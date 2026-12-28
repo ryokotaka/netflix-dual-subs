@@ -2,16 +2,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const zlib = require('node:zlib');
 
 const N = require('../ext/lib.js');
 const dict = require('../ext/dict.json');
 
-let passed = 0;
-function test(name, fn) {
-  fn();
-  passed++;
-  console.log('✓', name);
-}
+const tests = [];
+function test(name, fn) { tests.push([name, fn]); }
 
 // ---------- 1. Existing phrase lookup, lemmas & dictionary ----------
 test('phrase and word lookup (idioms, separable phrasal verbs, inflections)', () => {
@@ -273,6 +270,162 @@ test('manifest.json is valid MV3 with required hosts, scripts, resources, and pi
     const src = fs.readFileSync(path.join(extDir, file), 'utf8');
     new vm.Script(src, { filename: file });
   }
+
+  // Verify zero-key subtitle search/download host_permissions are present
+  for (const h of [
+    'https://v3.sg.media-imdb.com/*',
+    'https://opensubtitles-v3.strem.io/*',
+    'https://*.strem.io/*',
+    'https://rest.opensubtitles.org/*',
+    'https://dl.opensubtitles.org/*',
+  ]) {
+    assert.ok(manifest.host_permissions.includes(h), `host_permissions missing ${h}`);
+  }
 });
 
-console.log(`\nAll ${passed} test suites passed.`);
+// ---------- 7. Title cleanup, IMDb suggestion picking, subtitle ranking, ad stripping ----------
+test('parseTitleQuery cleans Japanese/English Prime Video badges and extracts season/episode/year', () => {
+  assert.deepEqual(N.parseTitleQuery('マイ・インターン (字幕版)'), {
+    imdbId: null, cleanTitle: 'マイ・インターン', displayQuery: 'マイ・インターン',
+    season: null, episode: null, year: null, isSeries: false,
+  });
+  assert.deepEqual(N.parseTitleQuery('The Intern [4K] (吹替版) - Amazon Prime Video'), {
+    imdbId: null, cleanTitle: 'The Intern', displayQuery: 'The Intern',
+    season: null, episode: null, year: null, isSeries: false,
+  });
+  assert.deepEqual(N.parseTitleQuery('Breaking Bad - Season 1, Ep. 1 Pilot'), {
+    imdbId: null, cleanTitle: 'Breaking Bad', displayQuery: 'Breaking Bad S01E01',
+    season: 1, episode: 1, year: null, isSeries: true,
+  });
+  assert.deepEqual(N.parseTitleQuery('ザ・ボーイズ シーズン2、エピソード3 (字幕版)'), {
+    imdbId: null, cleanTitle: 'ザ・ボーイズ', displayQuery: 'ザ・ボーイズ S02E03',
+    season: 2, episode: 3, year: null, isSeries: true,
+  });
+  assert.deepEqual(N.parseTitleQuery('The Intern (2015)'), {
+    imdbId: null, cleanTitle: 'The Intern', displayQuery: 'The Intern',
+    season: null, episode: null, year: 2015, isSeries: false,
+  });
+  assert.equal(N.parseTitleQuery('tt2361509').imdbId, 'tt2361509');
+});
+
+test('pickImdbSuggestion selects the right movie vs series candidate', () => {
+  const sample = {
+    d: [
+      { id: 'tt4533020', l: 'The Intern', qid: 'short', y: 2015, rank: 900000 },
+      { id: 'tt2361509', l: 'The Intern', qid: 'movie', y: 2015, rank: 1633 },
+      { id: 'tt43741215', l: 'The Intern', qid: 'movie', y: 2026, rank: 17467 },
+    ],
+  };
+  const pick = N.pickImdbSuggestion(sample, N.parseTitleQuery('The Intern'));
+  assert.equal(pick.imdbId, 'tt2361509');
+  assert.equal(pick.title, 'The Intern');
+  assert.equal(pick.year, 2015);
+  assert.equal(pick.type, 'movie');
+});
+
+test('normalizeStremioSubtitles, normalizeOpenSubtitlesRest, rankSubtitleCandidates & stripSubtitleAds', () => {
+  const stremio = N.normalizeStremioSubtitles({
+    subtitles: [
+      { id: '1', lang: 'jpn', url: 'https://subs5.strem.io/jp', subtitleFileName: 'intern.jp.srt' },
+      { id: '2', lang: 'eng', url: 'https://subs5.strem.io/cam', subtitleFileName: 'The.Intern.CAM.srt', fpsMilli: 25000 },
+      { id: '3', lang: 'eng', url: 'https://subs5.strem.io/bluray', subtitleFileName: 'The.Intern.2015.BluRay.SPARKS.srt', releaseGroup: 'SPARKS', fpsMilli: 23976 },
+      { id: '4', lang: 'eng', url: 'https://subs5.strem.io/amzn', subtitleFileName: 'The.Intern.2015.AMZN.WEB-DL.HI.srt', fpsMilli: 23976 },
+    ],
+  });
+  assert.equal(stremio.length, 3);
+  const rest = N.normalizeOpenSubtitlesRest([
+    { IDSubtitleFile: '9', ISO639: 'en', SubFormat: 'srt', SubFileName: 'The.Intern.2015.BluRay.SPARKS.srt', SubDownloadLink: 'https://dl.opensubtitles.org/9.gz', MovieFPS: '23.976', SubDownloadsCnt: '12000', SubHearingImpaired: '0' },
+    { IDSubtitleFile: '10', ISO639: 'en', SubFormat: 'srt', SubFileName: 'The.Intern.2015.WEB-DL.srt', SubDownloadLink: 'https://dl.opensubtitles.org/10.gz', MovieFPS: '23.976', SubDownloadsCnt: '5000', SubHearingImpaired: '0' },
+  ]);
+  const ranked = N.rankSubtitleCandidates([...stremio, ...rest], 8);
+  assert.equal(ranked.length, 4, 'dedupes duplicate release filename');
+  assert.equal(ranked[0].id, 'stremio:4', 'AMZN 23.98fps ranks first');
+  assert.equal(ranked[ranked.length - 1].id, 'stremio:2', 'CAM release ranks last');
+  assert.match(ranked[0].label, /AMZN.*23\.98fps.*HI/);
+
+  const cleaned = N.stripSubtitleAds([
+    { start: 6000, end: 12000, text: 'Watch Online Movies and Series for FREE\nwww.osdb.link/lm' },
+    { start: 74000, end: 77000, text: 'Freud said, "love and work."' },
+    { start: 6000000, end: 6005000, text: 'Support us and become VIP member' },
+  ]);
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0].text, 'Freud said, "love and work."');
+});
+
+// Helper to construct a minimal valid ZIP buffer (STORE or DEFLATE) for testing
+function makeTestZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const rawBuf = Buffer.from(e.content, 'utf8');
+    const method = e.deflate ? 8 : 0;
+    const compBuf = e.deflate ? zlib.deflateRawSync(rawBuf) : rawBuf;
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt32LE(compBuf.length, 18);
+    lfh.writeUInt32LE(rawBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(lfh, nameBuf, compBuf);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(method, 10);
+    cdh.writeUInt32LE(compBuf.length, 20);
+    cdh.writeUInt32LE(rawBuf.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt32LE(offset, 42);
+    cdParts.push(cdh, nameBuf);
+
+    offset += lfh.length + nameBuf.length + compBuf.length;
+  }
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+test('extractSubtitleFromBytes handles GZIP and ZIP (STORE & DEFLATE, skips __MACOSX)', async () => {
+  const srt = '1\n00:00:01,000 --> 00:00:03,000\nFreud said, love and work.\n';
+
+  // GZIP
+  const gz = zlib.gzipSync(Buffer.from(srt, 'utf8'));
+  assert.equal(N.isGzipBytes(gz), true);
+  const gzOut = await N.extractSubtitleFromBytes(gz, 'the-intern.srt.gz');
+  assert.equal(gzOut.name, 'the-intern.srt');
+  assert.equal(gzOut.text, srt);
+
+  // ZIP (DEFLATE + ignores __MACOSX & .nfo)
+  const zip = makeTestZip([
+    { name: '__MACOSX/._the-intern.srt', content: 'junk', deflate: false },
+    { name: 'readme.nfo', content: 'info', deflate: false },
+    { name: 'subs/The.Intern.2015.en.srt', content: srt, deflate: true },
+  ]);
+  assert.equal(N.isZipBytes(zip), true);
+  const zipOut = await N.extractSubtitleFromBytes(zip, 'archive.zip');
+  assert.equal(zipOut.name, 'The.Intern.2015.en.srt');
+  assert.equal(zipOut.text, srt);
+});
+
+(async () => {
+  let passed = 0;
+  for (const [name, fn] of tests) {
+    await fn();
+    passed++;
+    console.log('✓', name);
+  }
+  console.log(`\nAll ${passed} test suites passed.`);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});

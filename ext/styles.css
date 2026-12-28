@@ -22,6 +22,7 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
   font-family: -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", sans-serif;
   color: var(--nds-text);
 }
+#nds-root [hidden] { display: none !important; }
 #nds-root button { font: inherit; color: inherit; cursor: pointer; }
 
 /* ---- bottom dual subtitles ---- */
@@ -72,7 +73,7 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
 
 /* ---- hover popup ---- */
 #nds-pop {
-  position: fixed; z-index: 2147483002; max-height: 45vh; overflow: auto;
+  position: fixed; z-index: 2147483642; max-height: 45vh; overflow: auto;
   background: var(--nds-bg); border: 1px solid var(--nds-line); border-radius: 10px;
   padding: 10px 12px; box-shadow: 0 8px 30px rgba(0,0,0,.5); font-size: 14px; line-height: 1.5;
 }
@@ -99,16 +100,17 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
 /* ---- side panel ---- */
 #nds-panel {
   /* stop above the player's control bar so next-episode / subtitles / fullscreen stay clickable */
-  position: fixed; top: 0; right: 0; bottom: 100px; width: var(--nds-panel-w); z-index: 2147483001;
+  position: fixed; top: 0; right: 0; bottom: 100px; width: var(--nds-panel-w); z-index: 2147483640;
   background: var(--nds-bg); border-left: 1px solid var(--nds-line); border-bottom-left-radius: 10px;
   display: none; flex-direction: column; font-size: 13px;
 }
 #nds-root.nds-yt-inline #nds-panel { top: 56px; bottom: 16px; }
 #nds-root.nds-yt-inline #nds-open { top: 66px; }
-#nds-root.nds-prime #nds-panel { bottom: 112px; }
+/* Solid opaque backdrop on Prime Video so player overlay controls (1x, fullscreen, etc.) never bleed through */
+#nds-root.nds-prime #nds-panel { bottom: 112px; background: #111715; box-shadow: -6px 0 24px rgba(0,0,0,.7); }
 #nds-root.nds-panel-on #nds-panel { display: flex; }
 #nds-open {
-  position: fixed; top: 14px; right: 14px; z-index: 2147483001; width: 36px; height: 36px;
+  position: fixed; top: 14px; right: 14px; z-index: 2147483640; width: 36px; height: 36px;
   border-radius: 50%; border: 0; background: var(--nds-accent); color: var(--nds-accent-ink) !important; font-weight: 700; opacity: .9;
 }
 #nds-root.nds-panel-on #nds-open { display: none; }
@@ -129,14 +131,50 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
 .nds-pos-val { min-width: 34px; text-align: right; color: var(--nds-dim); font-variant-numeric: tabular-nums; font-size: 12px; }
 .nds-keys { font-size: 12px; color: var(--nds-dim); margin-top: 4px; }
 
-/* ---- external subtitle loader & timing offset bar ---- */
+/* ---- external subtitle loader, 1-click fetch & timing offset bar ---- */
 .nds-ext {
   padding: 8px 10px; border-bottom: 1px solid var(--nds-line);
-  background: rgba(147, 209, 182, 0.05); display: flex; flex-direction: column; gap: 6px; font-size: 12px;
+  background: rgba(147, 209, 182, 0.05); display: flex; flex-direction: column; gap: 7px; font-size: 12px;
+  max-height: 52vh; overflow-y: auto;
 }
 .nds-ext[hidden] { display: none; }
+.nds-ext-searchbox { display: flex; flex-direction: column; gap: 6px; }
+.nds-ext-q {
+  width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 7px;
+  border: 1px solid rgba(147, 209, 182, 0.28); background: var(--nds-field); color: var(--nds-text);
+  font: inherit; font-size: 12px; outline: none;
+}
+.nds-ext-q:focus { border-color: var(--nds-accent); }
+.nds-ext-fetch {
+  width: 100%; padding: 7px 10px; border-radius: 7px; border: 0;
+  background: var(--nds-accent); color: var(--nds-accent-ink) !important;
+  font-weight: 700; font-size: 12px; text-align: center; transition: opacity .15s;
+}
+.nds-ext-fetch:hover:not(:disabled) { opacity: .9; }
+.nds-ext-fetch:disabled { opacity: .6; cursor: wait; }
+.nds-ext-msg { font-size: 11px; color: var(--nds-hl); line-height: 1.4; }
+.nds-ext-msg.ok { color: #7bd88f; }
+.nds-ext-msg.ng { color: #ff8a8a; }
+.nds-cands { display: flex; flex-direction: column; gap: 3px; }
+.nds-cands-h { font-size: 11px; color: var(--nds-dim); }
+.nds-cand-list { display: flex; flex-direction: column; gap: 3px; max-height: 128px; overflow-y: auto; }
+.nds-cand {
+  display: flex; align-items: center; gap: 5px; width: 100%; text-align: left;
+  padding: 4px 7px; border-radius: 6px; border: 1px solid var(--nds-line);
+  background: rgba(255,255,255,.04); font-size: 11px; color: var(--nds-dim) !important;
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.nds-cand:hover:not(:disabled) { border-color: var(--nds-accent); color: var(--nds-text) !important; }
+.nds-cand.on { border-color: var(--nds-accent); background: var(--nds-accent-soft); color: var(--nds-text) !important; font-weight: 600; }
+.nds-cand-lbl { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nds-ext-manual { border-top: 1px solid var(--nds-line); padding-top: 5px; }
+.nds-ext-manual > summary { color: var(--nds-dim); font-size: 11px; cursor: pointer; user-select: none; list-style: none; }
+.nds-ext-manual > summary::before { content: '▸ '; }
+.nds-ext-manual[open] > summary::before { content: '▾ '; }
+.nds-ext-manual > summary:hover { color: var(--nds-text); }
+.nds-ext-manual-body { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
 .nds-ext-drop {
-  border: 1px dashed rgba(147, 209, 182, 0.45); border-radius: 8px; padding: 8px;
+  border: 1px dashed rgba(147, 209, 182, 0.45); border-radius: 8px; padding: 7px;
   text-align: center; color: var(--nds-dim); cursor: pointer; transition: border-color .15s, background .15s;
 }
 .nds-ext-drop:hover, .nds-ext-drop.over { border-color: var(--nds-accent); background: var(--nds-accent-soft); color: var(--nds-text); }
@@ -148,10 +186,11 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
 .nds-ext-btn:hover { border-color: var(--nds-accent); }
 .nds-ext-btn.on { background: var(--nds-accent); color: var(--nds-accent-ink) !important; border-color: var(--nds-accent); font-weight: 600; }
 .nds-ext-file { display: flex; align-items: center; gap: 6px; color: var(--nds-accent); font-size: 11px; }
+.nds-ext-file[hidden] { display: none; }
 .nds-ext-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nds-ext-off { min-width: 44px; text-align: center; font-variant-numeric: tabular-nums; color: var(--nds-hl) !important; }
 #nds-drop-overlay {
-  position: fixed; inset: 0; z-index: 2147483005; display: none; place-items: center;
+  position: fixed; inset: 0; z-index: 2147483645; display: none; place-items: center;
   background: rgba(10, 18, 14, 0.78); border: 3px dashed var(--nds-accent);
   color: var(--nds-text); font-size: 20px; font-weight: 600; pointer-events: none;
 }

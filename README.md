@@ -50,11 +50,10 @@ Netflix・Amazon Prime Video・YouTube で英語を学ぶ日本語話者のた�
 - **Case A — Title has a native English subtitle track**:
   - Play the video; the extension intercepts Prime Video's TTML2/DFXP/WebVTT subtitle track automatically and shows **English + Literal Japanese** dual subtitles.
 - **Case B — Prime Video Japan `(字幕版)` without an English track** (e.g. *The Intern* / 『マイ・インターン (字幕版)』 where Japanese subtitles are burned into the video stream):
-  1. Start playing the movie. After a few seconds with no English track detected, the **External Subtitles (`📄`)** bar opens automatically in the right panel (you can also toggle it anytime via the `📄` button).
-  2. Click **🔍 Search OpenSubtitles** to find an English `.srt` / `.vtt` file, then **drag and drop** it directly onto the video window (or click the drop box to pick the file).
-  3. English + Literal Japanese dual subtitles appear immediately and are saved locally for that movie (so resuming tomorrow reloads your `.srt` and timing offset automatically).
-  4. Use **`-0.5s` / `-0.1s` / `+0.1s` / `+0.5s`** (or <kbd>[</kbd> / <kbd>]</kbd>) to fine-tune sync with the Prime Video cut.
-  5. Click **⬛ Opaque backdrop (焼込み字幕カバー)** and drag **⚙ → Vertical position** (`0%–45%`) so the solid black dual-subtitle box either cleanly covers the burned-in theatrical Japanese subtitle or sits comfortably above it.
+  1. Start playing the movie. After a few seconds with no English track detected, the **External Subtitles (`📄`)** bar opens automatically in the right panel (you can also toggle it anytime via the `📄` button) with the title pre-filled (supporting both English titles like `The Intern` and Japanese titles like `マイ・インターン`).
+  2. Click **⚡ Fetch English subtitles (1-click) / ⚡ 英語字幕をワンクリック取得**. The extension resolves the title to its IMDb ID, fetches the best English subtitle directly inside the panel (no external website visits or manual unzipping), displays **English + Literal Japanese** immediately, and saves it locally for that movie.
+  3. If a release is slightly out of sync, click another release in the **candidate switcher** (top 8 English versions) or fine-tune with **`-0.5s` / `-0.1s` / `+0.1s` / `+0.5s`** (or <kbd>[</kbd> / <kbd>]</kbd>). You can also manually drop `.srt`, `.vtt`, `.zip`, or `.gz` files anytime.
+  4. Click **⬛ Opaque backdrop (焼込み字幕カバー)** and drag **⚙ → Vertical position** (`0%–45%`) so the solid black dual-subtitle box either cleanly covers the burned-in theatrical Japanese subtitle or sits comfortably above it.
 
 ---
 

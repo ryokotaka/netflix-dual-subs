@@ -1,7 +1,9 @@
 // Fetches subtitle files for the content script (avoids CORS problems on the CDN),
+// resolves titles -> IMDb ID -> zero-key English subtitles (Stremio OSv3 + OpenSubtitles REST),
 // translates text (AI literal batches + Google Translate fallback), caches translations
 // and external subtitles in IndexedDB, and manages daily backups.
-importScripts('keystore.js');
+importScripts('keystore.js', 'lib.js');
+const N = self.NDS;
 
 // Older versions kept the API keys in chrome.storage.local, which content scripts can
 // read; move them into the keystore once and set the flag content.js looks at.
@@ -229,7 +231,180 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch(e => sendResponse({ ok: false, error: String(e) }));
     return true;
   }
+  if (msg && msg.type === 'searchSubtitles') {
+    searchAndAutoLoadSubtitles(msg.query)
+      .then(r => sendResponse({ ok: true, ...r }))
+      .catch(e => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
+  if (msg && msg.type === 'downloadSubtitle') {
+    downloadSubtitleCandidate(msg.candidate)
+      .then(subtitle => sendResponse({ ok: true, subtitle }))
+      .catch(e => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
 });
+
+// ---------- One-click English subtitle search & download (zero API key) ----------
+const WIKI_API_UA = 'NetflixDualSubs/0.3 (https://github.com/ryokotaka/netflix-dual-subs)';
+
+async function fetchJson(url, opts = {}) {
+  const r = await fetch(url, { credentials: 'omit', ...opts });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+
+async function imdbSuggest(query, info) {
+  const q = String(query || '').trim();
+  if (!q) return null;
+  const first = /^[a-z0-9]/i.test(q) ? q[0].toLowerCase() : 'x';
+  const url = `https://v3.sg.media-imdb.com/suggestion/${first}/${encodeURIComponent(q)}.json`;
+  const data = await fetchJson(url);
+  return N.pickImdbSuggestion(data, info);
+}
+
+async function resolveViaJaWikipedia(title, info) {
+  const headers = { 'Api-User-Agent': WIKI_API_UA };
+  for (const suffix of [' 映画', '']) {
+    try {
+      const sUrl = `https://ja.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(title + suffix)}&srlimit=3&format=json&origin=*`;
+      const sData = await fetchJson(sUrl, { headers });
+      const hits = (sData && sData.query && sData.query.search) || [];
+      if (!hits.length) continue;
+      const titles = hits.map(h => h.title).join('|');
+      const pUrl = `https://ja.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(titles)}&prop=pageprops|langlinks&lllang=en&format=json&origin=*`;
+      const pData = await fetchJson(pUrl, { headers });
+      const pages = Object.values((pData && pData.query && pData.query.pages) || {});
+      for (const page of pages) {
+        const qid = page.pageprops && page.pageprops.wikibase_item;
+        if (qid) {
+          try {
+            const wd = await fetchJson(`https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${encodeURIComponent(qid)}&props=claims|labels&languages=en&format=json&origin=*`, { headers });
+            const ent = wd && wd.entities && wd.entities[qid];
+            const p345 = ent && ent.claims && ent.claims.P345 && ent.claims.P345[0] && ent.claims.P345[0].mainsnak && ent.claims.P345[0].mainsnak.datavalue && ent.claims.P345[0].mainsnak.datavalue.value;
+            if (p345 && /^tt\d+$/i.test(p345)) {
+              const enLabel = (ent.labels && ent.labels.en && ent.labels.en.value) || title;
+              return { imdbId: p345.toLowerCase(), title: enLabel, year: info.year || null, type: info.isSeries ? 'series' : 'movie' };
+            }
+          } catch (e) { /* Wikidata rate-limited: fall through to English langlink */ }
+        }
+        const enLink = page.langlinks && page.langlinks[0] && page.langlinks[0]['*'];
+        if (enLink) {
+          const enTitle = enLink.replace(/\s*\([^)]*(?:film|movie|TV series|miniseries|television)[^)]*\)\s*$/i, '').trim();
+          const hit = await imdbSuggest(enTitle, { ...info, cleanTitle: enTitle });
+          if (hit) return hit;
+        }
+      }
+    } catch (e) { /* try next suffix */ }
+  }
+  return null;
+}
+
+async function resolveViaCinemeta(title, info) {
+  const types = info.isSeries ? ['series', 'movie'] : ['movie', 'series'];
+  for (const t of types) {
+    try {
+      const data = await fetchJson(`https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(title)}.json`);
+      const metas = (data && Array.isArray(data.metas)) ? data.metas : [];
+      const hit = metas.find(m => m && /^tt\d+$/i.test(m.imdb_id || m.id || ''));
+      if (hit) {
+        const y = hit.releaseInfo ? parseInt(String(hit.releaseInfo).slice(0, 4), 10) : null;
+        return { imdbId: (hit.imdb_id || hit.id).toLowerCase(), title: hit.name || title, year: Number.isFinite(y) ? y : null, type: t };
+      }
+    } catch (e) { /* ignore */ }
+  }
+  return null;
+}
+
+async function resolveTitleToImdb(info) {
+  if (info.imdbId) {
+    return { imdbId: info.imdbId, title: info.cleanTitle || info.imdbId, year: info.year || null, type: info.isSeries ? 'series' : 'movie' };
+  }
+  const q = info.cleanTitle;
+  if (!q) throw new Error('作品名を入力してください');
+
+  // 1) IMDb suggest handles both English and Japanese titles directly
+  try {
+    const hit = await imdbSuggest(q, info);
+    if (hit) return hit;
+  } catch (e) { /* fall through */ }
+
+  // 2) Japanese Wikipedia -> Wikidata P345 / English langlink -> IMDb suggest
+  if (/[\u3040-\u30ff\u4e00-\u9faf]/.test(q)) {
+    const wpHit = await resolveViaJaWikipedia(q, info);
+    if (wpHit) return wpHit;
+  }
+
+  // 3) Stremio Cinemeta catalog fallback
+  const cmHit = await resolveViaCinemeta(q, info);
+  if (cmHit) return cmHit;
+
+  throw new Error(`作品が見つかりませんでした: ${q}`);
+}
+
+async function fetchSubtitleCandidates(resolved, info) {
+  const all = [];
+  const isSeries = info.isSeries || (resolved.type === 'series' && info.season != null && info.episode != null);
+  const imdbId = resolved.imdbId;
+
+  // Provider 1: Stremio OpenSubtitles v3 (UTF-8 cleaned, zero-key)
+  try {
+    const stremioUrl = isSeries
+      ? `https://opensubtitles-v3.strem.io/subtitles/series/${encodeURIComponent(imdbId)}:${info.season}:${info.episode}.json`
+      : `https://opensubtitles-v3.strem.io/subtitles/movie/${encodeURIComponent(imdbId)}.json`;
+    const data = await fetchJson(stremioUrl);
+    all.push(...N.normalizeStremioSubtitles(data));
+  } catch (e) {
+    console.warn('[NDS] Stremio OSv3 lookup failed', e);
+  }
+
+  // Provider 2: OpenSubtitles Legacy REST (fallback or supplement when < 3 hits)
+  if (all.length < 3) {
+    try {
+      const numId = imdbId.replace(/^tt/i, '');
+      const osUrl = isSeries
+        ? `https://rest.opensubtitles.org/search/episode-${info.episode}/imdbid-${numId}/season-${info.season}/sublanguageid-eng`
+        : `https://rest.opensubtitles.org/search/imdbid-${numId}/sublanguageid-eng`;
+      const data = await fetchJson(osUrl, { headers: { 'X-User-Agent': 'TemporaryUserAgent' } });
+      all.push(...N.normalizeOpenSubtitlesRest(data));
+    } catch (e) {
+      console.warn('[NDS] OpenSubtitles REST lookup failed', e);
+    }
+  }
+
+  return N.rankSubtitleCandidates(all, 8);
+}
+
+async function downloadSubtitleCandidate(candidate) {
+  if (!candidate || !candidate.url) throw new Error('無効な字幕候補です');
+  const r = await fetch(candidate.url, { credentials: 'omit' });
+  if (!r.ok) throw new Error('字幕ダウンロード失敗 HTTP ' + r.status);
+  const buf = await r.arrayBuffer();
+  const extracted = await N.extractSubtitleFromBytes(buf, candidate.fileName || 'subtitle.srt');
+  const cues = N.stripSubtitleAds(N.parseSubtitles(extracted.text));
+  if (!cues.length) throw new Error('字幕ファイルに有効なセリフがありませんでした');
+  return { name: extracted.name || candidate.fileName || 'subtitle.srt', text: extracted.text, cueCount: cues.length };
+}
+
+async function searchAndAutoLoadSubtitles(query) {
+  const info = N.parseTitleQuery(query);
+  const resolved = await resolveTitleToImdb(info);
+  const candidates = await fetchSubtitleCandidates(resolved, info);
+  if (!candidates.length) {
+    throw new Error(`英語字幕が見つかりませんでした (${resolved.title}${resolved.year ? ' ' + resolved.year : ''})`);
+  }
+  let lastErr = null;
+  for (let i = 0; i < Math.min(3, candidates.length); i++) {
+    try {
+      const subtitle = await downloadSubtitleCandidate(candidates[i]);
+      return { resolved, candidates, pickedIndex: i, subtitle };
+    } catch (e) {
+      lastErr = e;
+      console.warn('[NDS] subtitle candidate download failed, trying next', i, e);
+    }
+  }
+  throw lastErr || new Error('英語字幕のダウンロードに失敗しました');
+}
 
 // Unofficial endpoint (the one browser translators use): no key, no billing, but it
 // can rate-limit (HTTP 429) or go away. The caller falls back to YouTube tlang / Chrome's translator.

@@ -68,6 +68,26 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>E2E Demo</
     }
     if (m.type === 'extSubGet') return Promise.resolve({ ok: true, sub: null });
     if (m.type === 'extSubSet') { window.__metrics.extSubSets++; return Promise.resolve({ ok: true }); }
+    if (m.type === 'searchSubtitles') {
+      window.__metrics.searchCalls = (window.__metrics.searchCalls || 0) + 1;
+      return Promise.resolve({
+        ok: true,
+        resolved: { imdbId: 'tt2361509', title: 'The Intern', year: 2015, type: 'movie' },
+        candidates: [
+          { id: 'stremio:1', provider: 'stremio', url: 'https://subs5.strem.io/1', fileName: 'The.Intern.2015.BluRay.srt', label: 'BluRay · 23.98fps · SPARKS' },
+          { id: 'stremio:2', provider: 'stremio', url: 'https://subs5.strem.io/2', fileName: 'The.Intern.2015.WEB-DL.HI.srt', label: 'WEB-DL · 23.98fps · HI · EVO' },
+        ],
+        pickedIndex: 0,
+        subtitle: { name: 'The.Intern.2015.BluRay.srt', text: '1\\n00:00:05,000 --> 00:00:08,000\\nFreud said, love and work.\\n' },
+      });
+    }
+    if (m.type === 'downloadSubtitle') {
+      window.__metrics.downloadCalls = (window.__metrics.downloadCalls || 0) + 1;
+      return Promise.resolve({
+        ok: true,
+        subtitle: { name: m.candidate.fileName, text: '1\\n00:00:05,000 --> 00:00:08,000\\nWork and love. That is all there is.\\n' },
+      });
+    }
     if (m.type === 'translateLiteral') {
       window.__metrics.literalCalls++;
       const lines = (m.prompt.split('[translate]\\n')[1] || '').split('\\n').filter(Boolean);
@@ -175,6 +195,30 @@ try {
   const m2 = await js(`window.__metrics`);
   assert.equal(m2.literalCalls, 1, 'switching back to literal must reuse cached translation with 0 extra AI calls');
   console.log('✓ Switching modes & zero extra API calls on cached literal lines');
+
+  // Verify the [x] clear-external-subtitle row is hidden before any external sub is loaded
+  await js(`document.querySelector('.nds-extbtn').click()`);
+  const clearHiddenBefore = await js(`getComputedStyle(document.querySelector('.nds-ext-file')).display === 'none'`);
+  assert.equal(clearHiddenBefore, true, 'clear external subtitle row must be hidden when no external sub is loaded');
+
+  // Test 1-click subtitle search & auto-load + candidate switcher
+  await js(`(() => {
+    const q = document.querySelector('.nds-ext-q');
+    q.value = 'マイ・インターン (字幕版)';
+    q.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('.nds-ext-fetch').click();
+  })()`);
+  await until(`/Freud said, love and work/.test(document.querySelector('#nds-sub .nds-en').textContent)`, '1-click fetched subtitle');
+  await until(`/直訳:Freud said/.test(document.querySelector('#nds-sub .nds-ja').textContent)`, '1-click literal Japanese');
+  const candCount = await js(`document.querySelectorAll('.nds-cand').length`);
+  assert.equal(candCount, 2, 'candidate switcher should show 2 candidates');
+  const clearVisibleAfter = await js(`getComputedStyle(document.querySelector('.nds-ext-file')).display !== 'none'`);
+  assert.equal(clearVisibleAfter, true, 'active file row should be visible once external sub is loaded');
+
+  // Switch to candidate #2 in 1 click
+  await js(`document.querySelector('.nds-cand[data-idx="1"]').click()`);
+  await until(`/Work and love\\. That is all there is/.test(document.querySelector('#nds-sub .nds-en').textContent)`, 'switched candidate subtitle');
+  console.log('✓ 1-click subtitle fetch, candidate switcher, and [hidden] clear-button fix');
 
   // Test external .srt drop/upload, timing offset, opaque backdrop, and vertical slider
   await js(`(() => {

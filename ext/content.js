@@ -25,7 +25,12 @@
     cues: [],               // { rawStart, rawEnd, start, end, en, ja, jaNf, jaLit, jaMt }
     jaSource: 'none',       // 'official' | 'literal' | 'machine' | 'none'
     hasOfficialJa: false,
-    extSub: null,           // { name, text } when loaded from external .srt/.vtt
+    extSub: null,           // { name, text } when loaded from external .srt/.vtt/.zip or 1-click fetch
+    subCandidates: [],      // top English subtitle releases from 1-click search
+    subCandidateIdx: -1,
+    subResolved: null,      // { imdbId, title, year, type }
+    extQueryTouched: false,
+    searchingSubs: false,
     offsetMs: 0,
     repeat: -1, repeatAt: 0, hold: null, // R loop / line held after a jump
     hist: [], playUntil: 0, // looked-up words / end of a listening-quiz clip
@@ -234,8 +239,15 @@
         <button class="nds-close" ${tt('パネルを閉じる', 'Close the panel')}>✕</button>
       </div>
       <div class="nds-ext" hidden>
-        <div class="nds-ext-drop">${tr('📂 .srt / .vtt をクリックで選択 または ドロップ', '📂 Click or drop an .srt / .vtt file')}</div>
-        <input class="nds-ext-input" type="file" accept=".srt,.vtt,.ttml,.ttml2,.dfxp,.xml,.txt" hidden>
+        <div class="nds-ext-searchbox">
+          <input class="nds-ext-q" type="text" placeholder="作品名 (例: The Intern / マイ・インターン)" data-pja="作品名 (例: The Intern / マイ・インターン)" data-pen="Movie or show (e.g. The Intern / Title S01E01)">
+          <button class="nds-ext-fetch">${tr('⚡ 英語字幕をワンクリック取得', '⚡ Fetch English subtitles (1-click)')}</button>
+          <div class="nds-ext-msg" hidden></div>
+        </div>
+        <div class="nds-cands" hidden>
+          <div class="nds-cands-h">${tr('別の英語字幕バージョンに切替（ずれがある時）：', 'Switch English subtitle version (if out of sync):')}</div>
+          <div class="nds-cand-list"></div>
+        </div>
         <div class="nds-ext-file" hidden>
           <span class="nds-ext-name"></span>
           <button class="nds-ext-btn nds-ext-clear" ${tt('外部字幕を解除', 'Clear external subtitles')}>✕</button>
@@ -249,9 +261,18 @@
           <button class="nds-ext-btn nds-off" data-d="500">+0.5s</button>
         </div>
         <div class="nds-ext-row">
-          <button class="nds-ext-btn nds-ext-search">${tr('🔍 OpenSubtitlesで探す', '🔍 Search OpenSubtitles')}</button>
           <button class="nds-ext-btn nds-ext-cover">${tr('⬛ 焼込み字幕カバー', '⬛ Opaque backdrop')}</button>
         </div>
+        <details class="nds-ext-manual">
+          <summary>${tr('手動で .srt / .vtt / .zip を読み込む', 'Manual .srt / .vtt / .zip upload')}</summary>
+          <div class="nds-ext-manual-body">
+            <div class="nds-ext-drop">${tr('📂 .srt / .vtt / .zip をクリックで選択 または ドロップ', '📂 Click or drop an .srt / .vtt / .zip file')}</div>
+            <input class="nds-ext-input" type="file" accept=".srt,.vtt,.ttml,.ttml2,.dfxp,.xml,.zip,.gz,.txt" hidden>
+            <div class="nds-ext-row">
+              <button class="nds-ext-btn nds-ext-search">${tr('🔍 OpenSubtitlesをブラウザで開く', '🔍 Open OpenSubtitles in tab')}</button>
+            </div>
+          </div>
+        </details>
       </div>
       <div class="nds-settings" hidden>
         <label>${tr('訳す言語', 'Your language')} <select data-k="lang">${langOptions}</select></label>
@@ -296,12 +317,14 @@
     </div>
     <button id="nds-open" ${tt('字幕パネル (P)', 'Subtitle panel (P)')}>${tr('字', 'Aa')}</button>
     <div id="nds-pop" hidden></div>
-    <div id="nds-drop-overlay">${tr('📂 字幕ファイル (.srt / .vtt / .ttml) をドロップして読み込み', '📂 Drop a subtitle file (.srt / .vtt / .ttml) to load')}</div>`;
+    <div id="nds-drop-overlay">${tr('📂 字幕ファイル (.srt / .vtt / .zip) をドロップして読み込み', '📂 Drop a subtitle file (.srt / .vtt / .zip) to load')}</div>`;
 
   const subWrap = $('#nds-sub', root);
   const subEn = $('.nds-en', root), subJa = $('.nds-ja', root), panel = $('#nds-panel', root);
   const list = $('.nds-list', root), savedBox = $('.nds-saved', root), quizBox = $('.nds-quiz', root), histBox = $('.nds-hist', root), pop = $('#nds-pop', root);
   const statusEl = $('.nds-status', root), settingsBox = $('.nds-settings', root), extBox = $('.nds-ext', root);
+  const extQueryInput = $('.nds-ext-q', root), extFetchBtn = $('.nds-ext-fetch', root), extMsgEl = $('.nds-ext-msg', root);
+  const candsWrap = $('.nds-cands', root), candListEl = $('.nds-cand-list', root);
   const extFileInput = $('.nds-ext-input', root), extDrop = $('.nds-ext-drop', root), extFileRow = $('.nds-ext-file', root);
   const extNameEl = $('.nds-ext-name', root), extOffEl = $('.nds-ext-off', root), extCoverBtn = $('.nds-ext-cover', root);
   const posValEl = $('.nds-pos-val', root);
@@ -310,6 +333,7 @@
     const k = isJa() ? 'ja' : 'en';
     root.querySelectorAll('[data-ja]').forEach(e => { e.textContent = e.dataset[k]; });
     root.querySelectorAll('[data-tja]').forEach(e => { e.title = isJa() ? e.dataset.tja : e.dataset.ten; });
+    root.querySelectorAll('[data-pja]').forEach(e => { e.placeholder = isJa() ? e.dataset.pja : e.dataset.pen; });
     root.lang = k;
     setAi(S.ai);
   }
@@ -426,7 +450,7 @@
   };
   $('.nds-gset', root).onclick = () => (alive() ? chrome.runtime.sendMessage({ type: 'openOptions' }) : orphaned());
   chrome.storage.onChanged.addListener(ch => { if (ch.nds_ai) setAi(ch.nds_ai.newValue); });
-  $('.nds-extbtn', root).onclick = () => { extBox.hidden = !extBox.hidden; };
+  $('.nds-extbtn', root).onclick = () => { extBox.hidden = !extBox.hidden; if (!extBox.hidden) syncExtQueryInput(false); };
   $('.nds-gear', root).onclick = () => { settingsBox.hidden = !settingsBox.hidden; };
   $('.nds-close', root).onclick = () => togglePanel(false);
   $('#nds-open', root).onclick = () => togglePanel(true);
@@ -454,7 +478,37 @@
 
   function setStatus(s) { S.status = s; statusEl.textContent = s; statusEl.hidden = !s; }
 
-  // ---------- external subtitle loader (.srt / .vtt / .ttml) & timing offset ----------
+  // ---------- external subtitle loader (1-click fetch, candidate switcher, .srt/.vtt/.zip) ----------
+  function syncExtQueryInput(force) {
+    if (!force && S.extQueryTouched) return;
+    const raw = S.title || readTitle();
+    if (!raw) return;
+    const parsed = N.parseTitleQuery(raw);
+    if (parsed.displayQuery && extQueryInput.value !== parsed.displayQuery) {
+      extQueryInput.value = parsed.displayQuery;
+    }
+  }
+
+  function setExtMsg(text, kind = '') {
+    extMsgEl.textContent = text || '';
+    extMsgEl.className = 'nds-ext-msg' + (kind ? ' ' + kind : '');
+    extMsgEl.hidden = !text;
+  }
+
+  function renderCandidates() {
+    if (!S.subCandidates.length) {
+      candsWrap.hidden = true;
+      candListEl.innerHTML = '';
+      return;
+    }
+    candsWrap.hidden = false;
+    candListEl.innerHTML = S.subCandidates.map((c, idx) =>
+      `<button class="nds-cand${idx === S.subCandidateIdx ? ' on' : ''}" data-idx="${idx}" title="${esc(c.fileName || c.label)}">` +
+      `<span>${idx === S.subCandidateIdx ? '●' : '○'}</span>` +
+      `<span class="nds-cand-lbl">${esc(c.label)}</span></button>`
+    ).join('');
+  }
+
   function updateExtUi() {
     extOffEl.textContent = fmtOffset(S.offsetMs);
     if (S.extSub) {
@@ -465,6 +519,7 @@
       extFileRow.hidden = true;
       extNameEl.textContent = '';
     }
+    renderCandidates();
   }
 
   function adjustOffset(deltaMs, absolute = false) {
@@ -483,7 +538,7 @@
   }
 
   function loadExternalText(name, text, offsetMs = 0, persist = true) {
-    const parsed = N.parseSubtitles(text);
+    const parsed = N.stripSubtitleAds(N.parseSubtitles(text));
     const cleaned = parsed.map(c => ({
       rawStart: c.start, rawEnd: c.end, start: c.start, end: c.end,
       en: spoken(c.text), ja: '', jaLit: '', jaMt: '', jaNf: '',
@@ -509,19 +564,89 @@
     return true;
   }
 
+  async function fetchExternalSubtitles() {
+    if (S.searchingSubs) return;
+    syncExtQueryInput(false);
+    const query = extQueryInput.value.trim();
+    if (!query) {
+      setExtMsg(L('作品名を入力してください（例: The Intern / マイ・インターン）', 'Enter a movie or show title'), 'ng');
+      extQueryInput.focus();
+      return;
+    }
+    S.searchingSubs = true;
+    extFetchBtn.disabled = true;
+    setExtMsg(L('英語字幕を検索・取得中…', 'Searching and downloading English subtitles…'));
+    try {
+      const r = await sendBg({ type: 'searchSubtitles', query });
+      if (!r || !r.ok) throw new Error((r && r.error) || '検索に失敗しました');
+      S.subResolved = r.resolved || null;
+      S.subCandidates = Array.isArray(r.candidates) ? r.candidates : [];
+      S.subCandidateIdx = typeof r.pickedIndex === 'number' ? r.pickedIndex : 0;
+      if (r.subtitle && loadExternalText(r.subtitle.name, r.subtitle.text, 0, true)) {
+        const res = S.subResolved;
+        const matched = res ? `${res.title}${res.year ? ` (${res.year})` : ''}` : query;
+        setExtMsg(L(`✓ ${matched} の英語字幕を読み込みました（${S.cues.length}行）`, `✓ Loaded ${matched} (${S.cues.length} lines)`), 'ok');
+        flash(L(`英語字幕を取得しました（${S.cues.length}行）`, `Loaded ${S.cues.length} English lines`));
+      }
+    } catch (e) {
+      console.warn('[NDS] 1-click subtitle fetch failed', e);
+      setExtMsg(L('取得できませんでした：', 'Could not fetch: ') + String(e && e.message ? e.message : e), 'ng');
+    } finally {
+      S.searchingSubs = false;
+      extFetchBtn.disabled = false;
+    }
+  }
+
+  async function pickSubtitleCandidate(idx) {
+    const cand = S.subCandidates[idx];
+    if (!cand || S.searchingSubs) return;
+    S.searchingSubs = true;
+    candListEl.querySelectorAll('.nds-cand').forEach(b => { b.disabled = true; });
+    setExtMsg(L('別の字幕バージョンを読み込み中…', 'Loading selected subtitle version…'));
+    try {
+      const r = await sendBg({ type: 'downloadSubtitle', candidate: cand });
+      if (!r || !r.ok || !r.subtitle) throw new Error((r && r.error) || '読み込み失敗');
+      S.subCandidateIdx = idx;
+      if (loadExternalText(r.subtitle.name, r.subtitle.text, 0, true)) {
+        setExtMsg(L(`✓ 切替完了：${cand.label}（${S.cues.length}行）`, `✓ Switched to ${cand.label} (${S.cues.length} lines)`), 'ok');
+        flash(L('字幕バージョンを切り替えました', 'Switched subtitle version'));
+      }
+    } catch (e) {
+      console.warn('[NDS] candidate switch failed', e);
+      setExtMsg(L('切替に失敗しました：', 'Switch failed: ') + String(e && e.message ? e.message : e), 'ng');
+    } finally {
+      S.searchingSubs = false;
+      renderCandidates();
+    }
+  }
+
   async function handleSubtitleFile(file) {
     if (!file) return;
     try {
       const buf = await file.arrayBuffer();
-      const text = N.decodeSubtitleBuffer(buf);
-      if (loadExternalText(file.name, text, 0, true)) {
+      const extracted = await N.extractSubtitleFromBytes(buf, file.name);
+      if (loadExternalText(extracted.name, extracted.text, 0, true)) {
+        setExtMsg(L(`✓ ${extracted.name} を読み込みました（${S.cues.length}行）`, `✓ Loaded ${extracted.name} (${S.cues.length} lines)`), 'ok');
         flash(L(`外部字幕を読み込みました（${S.cues.length}行）`, `Loaded ${S.cues.length} subtitle lines`));
       }
     } catch (e) {
       console.warn('[NDS] external file load failed', e);
-      setStatus(L('字幕ファイルの読み込みに失敗しました', 'Failed to read subtitle file'));
+      setExtMsg(L('字幕ファイルの読み込みに失敗しました：', 'Failed to read subtitle file: ') + String(e && e.message ? e.message : e), 'ng');
     }
   }
+
+  extQueryInput.addEventListener('input', () => { S.extQueryTouched = true; });
+  for (const kev of ['keydown', 'keyup', 'keypress']) {
+    extQueryInput.addEventListener(kev, e => {
+      e.stopPropagation();
+      if (kev === 'keydown' && e.key === 'Enter') { e.preventDefault(); fetchExternalSubtitles(); }
+    });
+  }
+  extFetchBtn.onclick = () => fetchExternalSubtitles();
+  candListEl.addEventListener('click', e => {
+    const b = e.target.closest('.nds-cand');
+    if (b) pickSubtitleCandidate(+b.dataset.idx);
+  });
 
   extDrop.onclick = () => extFileInput.click();
   extFileInput.onchange = () => {
@@ -531,7 +656,8 @@
   };
   $('.nds-ext-clear', root).onclick = () => {
     const id = S.movieId;
-    S.extSub = null; S.offsetMs = 0;
+    S.extSub = null; S.offsetMs = 0; S.subCandidates = []; S.subCandidateIdx = -1; S.subResolved = null;
+    setExtMsg('');
     if (id && alive()) sendBg({ type: 'extSubSet', movieId: id, payload: null }).catch(() => {});
     updateExtUi();
     S.movieId = null; // reload native tracks if any
@@ -541,7 +667,7 @@
   });
   extOffEl.onclick = () => adjustOffset(0, true);
   $('.nds-ext-search', root).onclick = () => {
-    const q = (S.title || readTitle() || '').replace(/\s*\([^)]*字幕[^)]*\)\s*/g, '').replace(/\s*-\s*Season.*$/i, '').trim();
+    const q = (extQueryInput.value || N.parseTitleQuery(S.title || readTitle()).cleanTitle || '').trim();
     const url = q
       ? `https://www.opensubtitles.com/en/search-all/q-${encodeURIComponent(q)}/`
       : 'https://www.opensubtitles.com/';
@@ -556,7 +682,7 @@
       : L('不透明背景 OFF', 'Opaque backdrop: OFF'));
   };
 
-  // Drag-and-drop (.srt / .vtt / .ttml / .dfxp) onto the panel or active player window
+  // Drag-and-drop (.srt / .vtt / .ttml / .dfxp / .zip / .gz) onto the panel or active player window
   let dragDepth = 0;
   const hasFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
   window.addEventListener('dragenter', e => {
@@ -579,7 +705,7 @@
     root.classList.remove('nds-dragging');
     if (!watchId() || !e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
     const f = e.dataTransfer.files[0];
-    if (!/\.(?:srt|vtt|ttml2?|dfxp|xml|txt)$/i.test(f.name)) return;
+    if (!/\.(?:srt|vtt|ttml2?|dfxp|xml|zip|gz|txt)$/i.test(f.name)) return;
     e.preventDefault();
     e.stopPropagation();
     handleSubtitleFile(f);
@@ -659,7 +785,10 @@
     mount();
     if (++tickCount % 5 === 0) syncSubViewport();
     const title = readTitle();
-    if (title) S.title = title;
+    if (title) {
+      S.title = title;
+      syncExtQueryInput(false);
+    }
     if (id !== S.movieId) startMovie(id);
     if (!S.cues.length) return;
     const v = video(); if (!v) return;
@@ -790,6 +919,8 @@
     S.movieId = id; S.cues = []; S.idx = -1; S.source = 'none'; S.jaSource = 'none';
     S.hasOfficialJa = false; S.isAsrTrack = false; S.ytTlangCues = null;
     S.extSub = null; S.offsetMs = 0; S.pausedAt = -1; S.hold = null;
+    S.subCandidates = []; S.subCandidateIdx = -1; S.subResolved = null; S.extQueryTouched = false;
+    extQueryInput.value = ''; setExtMsg(''); syncExtQueryInput(true);
     if (S.repeat >= 0) setRepeat(-1);
     list.innerHTML = ''; renderSub(); updateExtUi(); applySettings();
     extBox.hidden = true;
@@ -817,9 +948,10 @@
         if (S.movieId !== id || S.source !== 'none') return;
         if (SITE === 'prime') {
           extBox.hidden = false;
+          syncExtQueryInput(false);
           setStatus(L(
-            '英語字幕トラックが見つかりません。上の枠に英語の .srt / .vtt をドロップ（または選択）すると英語＋直訳日本語で再生できます。',
-            'No English track found. Drop or choose an English .srt / .vtt above for English + literal subtitles.'
+            '英語字幕トラックがありません。上の「⚡ 英語字幕をワンクリック取得」を押すと自動で読み込みます。',
+            'No English track found. Click "⚡ Fetch English subtitles" above to load automatically.'
           ));
         } else if (SITE === 'youtube') {
           startDomMode();
@@ -899,9 +1031,10 @@
       if (!enTrack) {
         if (SITE === 'prime') {
           extBox.hidden = false;
+          syncExtQueryInput(false);
           setStatus(L(
-            'この作品には英語字幕トラックがありません。上の枠に英語の .srt / .vtt を読み込むと英語＋直訳日本語を表示できます。',
-            'No English track on this title. Load an English .srt / .vtt above for dual subtitles.'
+            'この作品には英語字幕トラックがありません。上の「⚡ 英語字幕をワンクリック取得」を押すと自動で読み込みます。',
+            'No English track on this title. Click "⚡ Fetch English subtitles" above to load automatically.'
           ));
         } else {
           setStatus(L('この作品は英語字幕が見つかりませんでした', 'No English subtitles for this title'));

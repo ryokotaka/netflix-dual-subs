@@ -284,6 +284,308 @@
     }
   }
 
+  // ---------- GZIP & ZIP subtitle extraction (pure JS + Web DecompressionStream) ----------
+  function isGzipBytes(bytes) {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return u8.length >= 2 && u8[0] === 0x1F && u8[1] === 0x8B;
+  }
+
+  function isZipBytes(bytes) {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return u8.length >= 4 && u8[0] === 0x50 && u8[1] === 0x4B && (u8[2] === 0x03 || u8[2] === 0x05);
+  }
+
+  async function decompressBytes(u8, format) {
+    const ds = new DecompressionStream(format);
+    const writer = ds.writable.getWriter();
+    writer.write(u8);
+    writer.close();
+    const out = await new Response(ds.readable).arrayBuffer();
+    return new Uint8Array(out);
+  }
+
+  // Parse ZIP Central Directory (handles data-descriptor entries reliably) and pick the best subtitle file.
+  async function extractSubtitleFromZip(bytes) {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    // Locate End of Central Directory (EOCD: 0x06054b50) within last 65KB
+    let eocd = -1;
+    const minOff = Math.max(0, u8.length - 65557);
+    for (let i = u8.length - 22; i >= minOff; i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error('Invalid ZIP archive (missing EOCD)');
+    const totalEntries = dv.getUint16(eocd + 10, true);
+    const cdOffset = dv.getUint32(eocd + 16, true);
+    const entries = [];
+    let pos = cdOffset;
+    const td = new TextDecoder('utf-8');
+    for (let idx = 0; idx < totalEntries && pos + 46 <= u8.length; idx++) {
+      if (dv.getUint32(pos, true) !== 0x02014b50) break;
+      const method = dv.getUint16(pos + 10, true);
+      const compSize = dv.getUint32(pos + 20, true);
+      const nameLen = dv.getUint16(pos + 28, true);
+      const extraLen = dv.getUint16(pos + 30, true);
+      const commentLen = dv.getUint16(pos + 32, true);
+      const localOff = dv.getUint32(pos + 42, true);
+      const name = td.decode(u8.subarray(pos + 46, pos + 46 + nameLen));
+      entries.push({ name, method, compSize, localOff });
+      pos += 46 + nameLen + extraLen + commentLen;
+    }
+    const subEntries = entries.filter(e =>
+      !e.name.endsWith('/') &&
+      !/(?:^|\/)(?:__MACOSX|\._)/i.test(e.name) &&
+      /\.(?:srt|vtt|ttml2?|dfxp|xml)$/i.test(e.name)
+    );
+    if (!subEntries.length) throw new Error('No .srt / .vtt file found inside ZIP');
+    // Prefer English .srt/.vtt files if multiple exist in archive
+    subEntries.sort((a, b) => {
+      const score = e => (/\.(?:srt|vtt)$/i.test(e.name) ? 10 : 0) + (/(?:^|[._\-\s])(en|eng|english)(?:[._\-\s]|$)/i.test(e.name) ? 5 : 0);
+      return score(b) - score(a);
+    });
+    const pick = subEntries[0];
+    if (pick.localOff + 30 > u8.length || dv.getUint32(pick.localOff, true) !== 0x04034b50) {
+      throw new Error('Corrupt ZIP local file header');
+    }
+    const lNameLen = dv.getUint16(pick.localOff + 26, true);
+    const lExtraLen = dv.getUint16(pick.localOff + 28, true);
+    const dataStart = pick.localOff + 30 + lNameLen + lExtraLen;
+    const compData = u8.subarray(dataStart, dataStart + pick.compSize);
+    let raw;
+    if (pick.method === 0) raw = compData;
+    else if (pick.method === 8) raw = await decompressBytes(compData, 'deflate-raw');
+    else throw new Error('Unsupported ZIP compression method: ' + pick.method);
+    const baseName = pick.name.split('/').pop() || pick.name;
+    return { name: baseName, text: decodeSubtitleBuffer(raw) };
+  }
+
+  async function extractSubtitleFromBytes(bytes, filename = 'subtitle.srt') {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (isZipBytes(u8)) return extractSubtitleFromZip(u8);
+    if (isGzipBytes(u8)) {
+      const raw = await decompressBytes(u8, 'gzip');
+      const name = String(filename || 'subtitle.srt').replace(/\.gz$/i, '') || 'subtitle.srt';
+      return { name, text: decodeSubtitleBuffer(raw) };
+    }
+    return { name: String(filename || 'subtitle.srt'), text: decodeSubtitleBuffer(u8) };
+  }
+
+  // Strip common third-party subtitle website promo cues (e.g. osdb.link / opensubtitles ads)
+  const SUB_AD_RE = /(?:osdb\.link|opensubtitles\.org|subscene\.com|advertise your product|support us and become vip|watch online movies and series for free|sync and corrections by|synced and corrected by)/i;
+  function stripSubtitleAds(cues) {
+    if (!Array.isArray(cues)) return [];
+    return cues.filter((c, i) => {
+      if ((i < 3 || i >= cues.length - 3) && SUB_AD_RE.test(c.text || '')) return false;
+      return true;
+    });
+  }
+
+  // ---------- title cleanup, IMDb resolution & subtitle candidate ranking ----------
+  function parseTitleQuery(rawTitle) {
+    let s = String(rawTitle || '').trim();
+    // Direct IMDb ID input (e.g. "tt2361509" or "tt0903747 S01E01")
+    const directImdb = s.match(/\b(tt\d{6,10})\b/i);
+
+    let season = null, episode = null;
+    const epPatterns = [
+      /\bS(\d{1,2})[\s._-]*E(\d{1,3})\b/i,
+      /\bSeason\s*(\d{1,2})\s*[,:\-–]?\s*(?:Ep\.?|Episode)\s*(\d{1,3})\b/i,
+      /シーズン\s*(\d{1,2})\s*[・、,\s\-–]*\s*(?:エピソード|Ep\.?|第)\s*(\d{1,3})\s*話?/i,
+      /第\s*(\d{1,2})\s*シーズン\s*[・、,\s\-–]*\s*第\s*(\d{1,3})\s*話/i,
+    ];
+    for (const re of epPatterns) {
+      const m = s.match(re);
+      if (m) {
+        season = parseInt(m[1], 10);
+        episode = parseInt(m[2], 10);
+        // Strip the matched episode chunk and any trailing episode title after it
+        s = s.slice(0, m.index).trim() || s.replace(re, ' ').trim();
+        break;
+      }
+    }
+
+    // Remove Prime Video / streaming region badges and edition tags
+    s = s
+      .replace(/[（(][^）)]*(?:字幕|吹替|吹き替え|日本語|英語|4K|UHD|HD|Ultra HD|HDR|見放題|レンタル|購入|Amazon|Prime)[^）)]*[）)]/gi, ' ')
+      .replace(/[\[【][^\]】]*(?:字幕|吹替|吹き替え|4K|UHD|HD|HDR|CC|SDH)[^\]】]*[\]】]/gi, ' ')
+      .replace(/\s*[-–—|:]\s*(?:Amazon\.co\.jp|Prime Video|Amazon|Netflix|Watch online).*$/i, '')
+      .replace(/\s*[-–—|:]\s*$/, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    let year = null;
+    const ym = s.match(/(?:\s+[（(]?|\s+)((?:19[2-9]\d|20[0-3]\d))[）)]?$/);
+    if (ym && s.slice(0, ym.index).trim().length >= 2) {
+      year = parseInt(ym[1], 10);
+      s = s.slice(0, ym.index).trim();
+    }
+
+    const cleanTitle = s.trim();
+    const isSeries = season != null && episode != null;
+    const displayQuery = isSeries
+      ? `${cleanTitle} S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`.trim()
+      : cleanTitle;
+    return {
+      imdbId: directImdb ? directImdb[1].toLowerCase() : null,
+      cleanTitle,
+      displayQuery,
+      season,
+      episode,
+      year,
+      isSeries,
+    };
+  }
+
+  function pickImdbSuggestion(data, info = {}) {
+    const list = (data && Array.isArray(data.d) ? data.d : []).filter(x => x && /^tt\d+$/i.test(x.id || ''));
+    if (!list.length) return null;
+    const wantSeries = !!info.isSeries;
+    const targetYear = info.year || null;
+    const qNorm = String(info.cleanTitle || '').toLowerCase().replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9faf]+/g, '');
+
+    const scored = list.map((item, idx) => {
+      const qid = String(item.qid || item.q || '').toLowerCase();
+      const isTv = /tvseries|tvminiseries|tv series|tv mini/i.test(qid);
+      const isMovie = /movie|feature|tvmovie/i.test(qid);
+      let score = 100 - idx * 6;
+      if (wantSeries) {
+        if (isTv) score += 60;
+        else if (isMovie) score -= 25;
+      } else {
+        if (isMovie) score += 50;
+        else if (isTv) score += 10;
+        else score -= 30; // short / videoGame / episode
+      }
+      if (/short|videogame|musicvideo/i.test(qid)) score -= 50;
+      if (targetYear && item.y) {
+        const diff = Math.abs(item.y - targetYear);
+        if (diff === 0) score += 45;
+        else if (diff === 1) score += 20;
+        else score -= 15;
+      }
+      if (qNorm && item.l) {
+        const lNorm = String(item.l).toLowerCase().replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9faf]+/g, '');
+        if (lNorm === qNorm) score += 30;
+      }
+      if (typeof item.rank === 'number' && item.rank > 0) {
+        score += Math.max(0, 25 - Math.log10(item.rank) * 5);
+      }
+      return { item, score, isTv };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    const best = scored[0].item;
+    return {
+      imdbId: best.id.toLowerCase(),
+      title: best.l || info.cleanTitle || '',
+      year: best.y || null,
+      type: scored[0].isTv || wantSeries ? 'series' : 'movie',
+    };
+  }
+
+  function formatFps(rawFps, fpsMilli) {
+    const val = fpsMilli ? Number(fpsMilli) / 1000 : Number(rawFps);
+    if (!val || !Number.isFinite(val) || val < 15 || val > 120) return '';
+    return val.toFixed(2).replace(/\.00$/, '');
+  }
+
+  function detectFormatTag(str) {
+    const s = String(str || '');
+    if (/\b(?:AMZN|AMAZON)\b/i.test(s)) return 'AMZN';
+    if (/\b(?:WEB-?DL|WEBDL)\b/i.test(s)) return 'WEB-DL';
+    if (/\bWEBRip\b/i.test(s)) return 'WEBRip';
+    if (/\b(?:Blu-?Ray|BDRip|BRRip)\b/i.test(s)) return 'BluRay';
+    if (/\bHDRip\b/i.test(s)) return 'HDRip';
+    if (/\bHDTV\b/i.test(s)) return 'HDTV';
+    if (/\bDVDRip|DVD\b/i.test(s)) return 'DVD';
+    return '';
+  }
+
+  function buildCandidateLabel(c) {
+    const parts = [];
+    if (c.format) parts.push(c.format);
+    if (c.fps) parts.push(c.fps + 'fps');
+    if (c.hi) parts.push('HI');
+    const release = (c.releaseGroup || c.fileName || '').replace(/\.(?:srt|vtt|gz|zip)$/i, '');
+    if (release) parts.push(release.slice(0, 32));
+    return parts.join(' · ') || 'English subtitle';
+  }
+
+  function normalizeStremioSubtitles(data) {
+    const subs = (data && Array.isArray(data.subtitles)) ? data.subtitles : [];
+    return subs
+      .filter(s => s && s.url && /^(?:en|eng)\b/i.test(String(s.lang || '')))
+      .map(s => {
+        const fileName = s.subtitleFileName || s.movieReleaseName || `stremio-${s.id || ''}.srt`;
+        const hi = /(?:^|[._\-\s\[])(?:HI|SDH|CC)(?:[._\-\s\]]|$)/i.test(fileName);
+        const fps = formatFps(null, s.fpsMilli);
+        const format = detectFormatTag(fileName) || detectFormatTag(s.movieReleaseName) || s.releaseFormat || '';
+        const item = {
+          id: 'stremio:' + (s.id || fnv1a(s.url)),
+          provider: 'stremio',
+          url: s.url,
+          fileName,
+          releaseGroup: s.releaseGroup || '',
+          format,
+          fps,
+          hi,
+          downloads: 0,
+        };
+        item.label = buildCandidateLabel(item);
+        return item;
+      });
+  }
+
+  function normalizeOpenSubtitlesRest(data) {
+    const arr = Array.isArray(data) ? data : [];
+    return arr
+      .filter(s => s && (s.SubDownloadLink || s.ZipDownloadLink) && /^(?:en|eng)\b/i.test(String(s.ISO639 || s.SubLanguageID || 'en')))
+      .filter(s => !s.SubFormat || /^(?:srt|vtt|sub)$/i.test(String(s.SubFormat)))
+      .map(s => {
+        const fileName = s.SubFileName || s.MovieReleaseName || `os-${s.IDSubtitleFile || ''}.srt`;
+        const hi = String(s.SubHearingImpaired || '0') === '1' || /(?:^|[._\-\s\[])(?:HI|SDH|CC)(?:[._\-\s\]]|$)/i.test(fileName);
+        const fps = formatFps(s.MovieFPS, null);
+        const format = detectFormatTag(fileName) || detectFormatTag(s.MovieReleaseName) || s.InfoFormat || '';
+        const item = {
+          id: 'os:' + (s.IDSubtitleFile || s.IDSubtitle || fnv1a(s.SubDownloadLink || '')),
+          provider: 'opensubtitles',
+          url: s.SubDownloadLink || s.ZipDownloadLink,
+          fileName,
+          releaseGroup: s.InfoReleaseGroup || '',
+          format,
+          fps,
+          hi,
+          downloads: parseInt(s.SubDownloadsCnt || '0', 10) || 0,
+        };
+        item.label = buildCandidateLabel(item);
+        return item;
+      });
+  }
+
+  function rankSubtitleCandidates(candidates, limit = 8) {
+    const seen = new Set();
+    const deduped = [];
+    for (const c of candidates || []) {
+      if (!c || !c.url) continue;
+      const key = String(c.fileName || c.url).toLowerCase().replace(/[^a-z0-9]+/g, '');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(c);
+    }
+    const fmtScore = { AMZN: 45, 'WEB-DL': 40, WEBRip: 35, BluRay: 32, HDRip: 20, HDTV: 18, DVD: 8 };
+    const scoreOf = c => {
+      let sc = 0;
+      if (c.provider === 'stremio') sc += 25; // UTF-8 cleaned, no osdb promo cues
+      sc += fmtScore[c.format] || 10;
+      if (c.fps && Math.abs(parseFloat(c.fps) - 23.98) < 0.05) sc += 15;
+      if (!c.hi) sc += 4; // slight preference for clean dialogue; HI still stays in switcher
+      if (/cam|hdts|telesync|screener|workprint/i.test(c.fileName || '')) sc -= 60;
+      if (c.downloads > 0) sc += Math.min(20, Math.log10(c.downloads + 1) * 5);
+      return sc;
+    };
+    deduped.sort((a, b) => scoreOf(b) - scoreOf(a));
+    return deduped.slice(0, limit);
+  }
+
   // Pick, for each target cue, the source cues that overlap it most in time.
   function alignCues(target, source) {
     let j = 0;
@@ -623,6 +925,8 @@
     detectSite, extractYoutubeId, extractPrimeId,
     parseClock, parseVTT, parseSRT, parseTTML, parseYouTubeJson3, parseYouTubeXml, parseSubtitles,
     applyOffset, decodeSubtitleBuffer, alignCues,
+    isGzipBytes, isZipBytes, extractSubtitleFromZip, extractSubtitleFromBytes, stripSubtitleAds,
+    parseTitleQuery, pickImdbSuggestion, normalizeStremioSubtitles, normalizeOpenSubtitlesRest, rankSubtitleCandidates,
     fnv1a, translationCacheKey, planTranslationBatch,
     literalSchema, geminiLiteralSchema, literalSystem, literalPrompt, parseLiteralResponse,
     tokenize, lemmas, lookupWord, lookupPhrase, cleanText, stripSdh,
