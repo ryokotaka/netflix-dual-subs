@@ -1,7 +1,12 @@
-// Main UI: dual subtitles, subtitle list panel, hover dictionary, shortcuts.
+// Main UI: dual subtitles (English + literal Japanese), transcript panel,
+// external .srt/.vtt loader + timing offset, hover dictionary, AI explanations, review quiz.
+// Supports Netflix, YouTube, and Amazon Prime Video.
 (() => {
   'use strict';
   const N = self.NDS;
+  const SITE = N.detectSite(location.href);
+  if (SITE === 'unknown') return;
+
   // The learner's language (settings.lang): subtitles are translated into it, the AI
   // explains in it, and the UI is Japanese for Japanese and English for everyone else.
   const lang = () => N.langCode(S.settings.lang);
@@ -11,14 +16,22 @@
   const S = {
     tracksByMovie: {},
     lastTracksMovie: null,
+    ytTimedtextByMovie: {}, // movieId -> [{ lang, kind, tlang, body }]
+    ytTlangCues: null,      // YouTube tlang=<lang> fallback cues
+    ytTriggerSent: {},      // movieId -> boolean
+    primeMeta: { movieId: '', title: '' },
+    primeSubBodies: [],     // [{ url, text }]
     movieId: null,
-    cues: [],          // {start, end, en, ja (shown), jaNf (Netflix's), jaMt (machine)}
-    jaSource: 'none',  // 'netflix' | 'machine' | 'none'
+    cues: [],               // { rawStart, rawEnd, start, end, en, ja, jaNf, jaLit, jaMt }
+    jaSource: 'none',       // 'official' | 'literal' | 'machine' | 'none'
     hasOfficialJa: false,
+    extSub: null,           // { name, text } when loaded from external .srt/.vtt
+    offsetMs: 0,
     repeat: -1, repeatAt: 0, hold: null, // R loop / line held after a jump
     hist: [], playUntil: 0, // looked-up words / end of a listening-quiz clip
     googleFailedAt: 0,
-    source: 'none',    // 'track' | 'dom'
+    aiLiteralFailedAt: 0,
+    source: 'none',         // 'track' | 'external' | 'dom'
     idx: -1,
     pausedAt: -1,
     hoverPaused: false,
@@ -27,40 +40,188 @@
     translating: false,
     status: '',
     saved: [],
-    settings: { lang: 'ja', quizPool: 'saved', shrinkVideo: false, subSize: '1', subPos: '9', hideSdh: true, showJa: true, jaBlur: true, jaBottom: false, jaOfficial: false, hideNetflix: true, autoPause: false, hoverPause: true, panel: true },
+    settings: {
+      lang: 'ja',
+      quizPool: 'saved',
+      shrinkVideo: false,
+      subSize: '1',
+      subPos: '9',
+      subBackdrop: 'none',  // 'none' | 'semi' | 'opaque'
+      hideSdh: true,
+      showJa: true,
+      jaBlur: true,
+      jaBottom: true,
+      jaMode: 'literal',    // 'literal' | 'machine' | 'official'
+      jaOfficial: false,    // legacy compat flag
+      hideNetflix: true,    // hides native captions on Netflix / YouTube / Prime Video
+      autoPause: false,
+      hoverPause: true,
+      panel: true,
+    },
   };
 
-  // ---------- storage ----------
-  // After the extension is reloaded, a content script left in an open tab loses chrome.*
-  // until the page is reloaded; say so instead of throwing.
+  // ---------- storage & messaging ----------
   const alive = () => { try { return !!chrome.runtime.id; } catch (e) { return false; } };
   const orphaned = () => { setStatus(L('拡張機能が更新されました。ページを再読み込みしてください', 'The extension was updated. Reload the page.')); return false; };
   const saveSettings = () => alive() ? chrome.storage.local.set({ nds_settings: S.settings }) : orphaned();
   const saveSaved = () => { refreshSavedWords(); return alive() ? chrome.storage.local.set({ nds_saved: S.saved }) : orphaned(); };
+  const sendBg = msg => !alive() ? (orphaned(), Promise.reject(new Error('extension reloaded'))) : new Promise((res, rej) => {
+    try {
+      chrome.runtime.sendMessage(msg, r => {
+        if (chrome.runtime.lastError) return rej(new Error(chrome.runtime.lastError.message));
+        res(r);
+      });
+    } catch (e) { rej(e); }
+  });
 
-  fetch(chrome.runtime.getURL('dict.json')).then(r => r.json()).then(d => { S.dict = d; });
+  fetch(chrome.runtime.getURL('dict.json')).then(r => r.json()).then(d => { S.dict = d; }).catch(() => {});
+
+  // Fetch inside the page's MAIN world (preserves YouTube/Prime same-origin cookies)
+  let pageFetchSeq = 0;
+  const pageFetchPending = new Map();
+  window.addEventListener('message', ev => {
+    if (ev.source !== window || !ev.data || ev.data.__nds !== 'page_fetch_res') return;
+    const p = pageFetchPending.get(ev.data.reqId);
+    if (!p) return;
+    pageFetchPending.delete(ev.data.reqId);
+    if (ev.data.ok) p.res(ev.data.text); else p.rej(new Error(ev.data.error || 'page fetch failed'));
+  });
+  function pageFetch(url) {
+    return new Promise((res, rej) => {
+      const reqId = ++pageFetchSeq;
+      const timer = setTimeout(() => { pageFetchPending.delete(reqId); rej(new Error('page fetch timeout')); }, 10000);
+      pageFetchPending.set(reqId, {
+        res: t => { clearTimeout(timer); res(t); },
+        rej: e => { clearTimeout(timer); rej(e); },
+      });
+      window.postMessage({ __nds: 'page_fetch', reqId, url }, '*');
+    });
+  }
+  const fetchText = url => sendBg({ type: 'fetchText', url }).then(r => (r && r.ok ? r.text : Promise.reject(new Error(r ? r.error : 'no response'))));
+  async function fetchSubUrl(url) {
+    if (SITE === 'youtube') {
+      try {
+        const text = await pageFetch(url);
+        if (text && text.trim()) return text;
+      } catch (e) { /* fall back to background fetch */ }
+    }
+    return fetchText(url);
+  }
 
   // ---------- helpers ----------
   const $ = (sel, el = document) => el.querySelector(sel);
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const video = () => $('video');
+  const fmt = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+  const fmtOffset = ms => (ms >= 0 ? '+' : '') + (ms / 1000).toFixed(1) + 's';
+
+  function video() {
+    if (SITE === 'netflix') return $('video');
+    if (SITE === 'youtube') return $('video.html5-main-video') || $('#movie_player video') || $('video');
+    if (SITE === 'prime') {
+      const sels = [
+        '#dv-web-player.dv-player-fullscreen video',
+        '.atvwebplayersdk-video-surface video',
+        '.webPlayerSDKContainer video',
+        '.rendererContainer video',
+        'video',
+      ];
+      for (const sel of sels) {
+        let best = null, bestArea = -1;
+        for (const v of document.querySelectorAll(sel)) {
+          if (v.closest('.dv-dp-node-trailer')) continue;
+          const r = v.getBoundingClientRect();
+          const area = r.width * r.height;
+          if (area > bestArea && (v.currentSrc || v.readyState > 0 || area > 40000)) {
+            best = v; bestArea = area;
+          }
+        }
+        if (best) return best;
+      }
+    }
+    return $('video');
+  }
+
   const nowMs = () => { const v = video(); return v ? v.currentTime * 1000 : 0; };
-  const watchId = () => { const m = location.pathname.match(/\/watch\/(\d+)/); return m ? m[1] : null; };
-  const fmt = ms => { const s = Math.floor(ms / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
-  const seek = ms => window.postMessage({ __nds: 'seek', ms }, '*');
-  const fetchText = url => !alive() ? (orphaned(), Promise.reject(new Error('extension reloaded'))) : new Promise((res, rej) =>
-    chrome.runtime.sendMessage({ type: 'fetchText', url }, r => (r && r.ok ? res(r.text) : rej(new Error(r ? r.error : 'no response')))));
+
+  function isPrimePlayerActive() {
+    const activeContainer = document.querySelector(
+      '#dv-web-player.dv-player-fullscreen, .dv-player-fullscreen, .atvwebplayersdk-player-container, .atvwebplayersdk-overlays-container, .atvwebplayersdk-video-surface'
+    );
+    if (activeContainer) {
+      const r = activeContainer.getBoundingClientRect();
+      if (r.width > 300 && r.height > 160) return true;
+    }
+    // Fallback for Prime Video detail/watch pages where player mounts inside webPlayerSDKContainer
+    const isVideoUrl = location.hostname.includes('primevideo.com') || /\/gp\/video\/|\/detail\//i.test(location.pathname);
+    if (isVideoUrl) {
+      const v = video();
+      if (v && !v.closest('.dv-dp-node-trailer')) {
+        const r = v.getBoundingClientRect();
+        if (r.width > 300 && r.height > 160 && (v.currentSrc || v.readyState > 0)) return true;
+      }
+    }
+    return false;
+  }
+
+  function watchId() {
+    if (SITE === 'netflix') {
+      const m = location.pathname.match(/\/watch\/(\d+)/);
+      return m ? m[1] : null;
+    }
+    if (SITE === 'youtube') {
+      const vid = N.extractYoutubeId(location.href);
+      return vid ? 'yt:' + vid : null;
+    }
+    if (SITE === 'prime') {
+      if (!isPrimePlayerActive()) return null;
+      if (S.primeMeta.movieId) return S.primeMeta.movieId;
+      const pid = N.extractPrimeId(location.href);
+      if (pid) return 'pv:' + pid;
+      const t = readTitle();
+      return t ? 'pv:' + N.fnv1a(t) : 'pv:player';
+    }
+    return null;
+  }
+
+  function readTitle() {
+    if (SITE === 'netflix') {
+      const el = document.querySelector('[data-uia="video-title"]');
+      return el ? el.innerText.replace(/\s*\n\s*/g, ' ').trim() : '';
+    }
+    if (SITE === 'youtube') {
+      const el = document.querySelector('h1.ytd-watch-metadata yt-formatted-string, h1.ytd-video-primary-info-renderer, #title h1');
+      return (el && el.textContent.trim()) || document.title.replace(/\s*-\s*YouTube\s*$/, '').trim();
+    }
+    if (SITE === 'prime') {
+      const main = document.querySelector('.atvwebplayersdk-title-text');
+      const sub = document.querySelector('.atvwebplayersdk-subtitle-text');
+      const combined = [main && main.textContent.trim(), sub && sub.textContent.trim()].filter(Boolean).join(' - ');
+      if (combined) return combined;
+      if (S.primeMeta.title) return S.primeMeta.title;
+      return document.title.replace(/\s*[-|:]\s*(?:Amazon\.co\.jp|Prime Video|Amazon).*$/i, '').trim();
+    }
+    return '';
+  }
+
+  function seek(ms) {
+    const target = Math.max(0, Math.round(ms));
+    window.postMessage({ __nds: 'seek', ms: target }, '*');
+    if (SITE !== 'netflix') {
+      const v = video();
+      if (v) v.currentTime = target / 1000;
+    }
+  }
 
   // ---------- UI ----------
-  // Static text carries both languages; applyUiLang() shows the right one.
   const t2 = (ja, en) => `data-ja="${esc(ja)}" data-en="${esc(en)}"`;
   const tr = (ja, en) => `<span ${t2(ja, en)}>${esc(ja)}</span>`;
   const tt = (ja, en) => `data-tja="${esc(ja)}" data-ten="${esc(en)}"`;
   const langOptions = Object.entries(N.LANGS).map(([k, [nat, eng]]) => `<option value="${k}">${esc(nat)}${k === 'ja' ? '' : ` (${esc(eng)})`}</option>`).join('');
   const root = document.createElement('div');
   root.id = 'nds-root';
+  if (SITE === 'prime') root.classList.add('nds-prime');
   root.innerHTML = `
-    <div id="nds-sub"><div class="nds-en"></div><div class="nds-ja"></div></div>
+    <div id="nds-sub"><div class="nds-sub-box"><div class="nds-en"></div><div class="nds-ja"></div></div></div>
     <div id="nds-panel">
       <div class="nds-head">
         <button data-tab="subs" class="on">${tr('字幕', 'Lines')}</button>
@@ -68,25 +229,64 @@
         <button data-tab="quiz">${tr('復習', 'Review')}<span class="nds-due"></span></button>
         <button data-tab="hist">${tr('履歴', 'History')}</button>
         <span class="nds-sp"></span>
+        <button class="nds-extbtn" ${tt('外部字幕・タイミング調整', 'External subtitles & offset')}>📄</button>
         <button class="nds-gear" ${tt('設定', 'Settings')}>⚙</button>
         <button class="nds-close" ${tt('パネルを閉じる', 'Close the panel')}>✕</button>
       </div>
+      <div class="nds-ext" hidden>
+        <div class="nds-ext-drop">${tr('📂 .srt / .vtt をクリックで選択 または ドロップ', '📂 Click or drop an .srt / .vtt file')}</div>
+        <input class="nds-ext-input" type="file" accept=".srt,.vtt,.ttml,.ttml2,.dfxp,.xml,.txt" hidden>
+        <div class="nds-ext-file" hidden>
+          <span class="nds-ext-name"></span>
+          <button class="nds-ext-btn nds-ext-clear" ${tt('外部字幕を解除', 'Clear external subtitles')}>✕</button>
+        </div>
+        <div class="nds-ext-row">
+          <span class="nds-cl">${tr('ずれ調整', 'Offset')}</span>
+          <button class="nds-ext-btn nds-off" data-d="-500">-0.5s</button>
+          <button class="nds-ext-btn nds-off" data-d="-100">-0.1s</button>
+          <button class="nds-ext-btn nds-ext-off" ${tt('0.0sにリセット', 'Reset offset to 0.0s')}>+0.0s</button>
+          <button class="nds-ext-btn nds-off" data-d="100">+0.1s</button>
+          <button class="nds-ext-btn nds-off" data-d="500">+0.5s</button>
+        </div>
+        <div class="nds-ext-row">
+          <button class="nds-ext-btn nds-ext-search">${tr('🔍 OpenSubtitlesで探す', '🔍 Search OpenSubtitles')}</button>
+          <button class="nds-ext-btn nds-ext-cover">${tr('⬛ 焼込み字幕カバー', '⬛ Opaque backdrop')}</button>
+        </div>
+      </div>
       <div class="nds-settings" hidden>
         <label>${tr('訳す言語', 'Your language')} <select data-k="lang">${langOptions}</select></label>
+        <label>${tr('日本語訳モード', 'Translation mode')}
+          <select data-k="jaMode">
+            <option value="literal" ${t2('直訳（AI優先・自動フォールバック）', 'Literal (AI if key set, else fast MT)')}>直訳（AI優先・自動フォールバック）</option>
+            <option value="machine" ${t2('機械翻訳（無料・高速）', 'Machine translation (free, fast)')}>機械翻訳（無料・高速）</option>
+            <option value="official" ${t2('公式字幕（意訳・省略あり）', 'Official subtitles (looser)')}>公式字幕（意訳・省略あり）</option>
+          </select>
+        </label>
         <label><input type="checkbox" data-k="hideSdh"> ${tr('効果音・話者名・歌詞を隠す（[laughs] など）', 'Hide sound effects, speaker names and lyrics ([laughs] etc.)')}</label>
         <label><input type="checkbox" data-k="showJa"> ${tr('日本語訳を表示', 'Show the translation')}</label>
         <label><input type="checkbox" data-k="jaBlur"> ${tr('右の日本語をぼかす（カーソルを合わせると表示）', 'Blur the translation in the panel (hover to see it)')}</label>
         <label><input type="checkbox" data-k="jaBottom"> ${tr('動画の下の字幕にも日本語を出す', 'Show the translation under the video too')}</label>
-        <label><input type="checkbox" data-k="jaOfficial"> ${tr('Netflix公式の日本語字幕を使う（意訳・省略あり）', "Use Netflix's own subtitles in your language (looser)")}</label>
-        <label><input type="checkbox" data-k="hideNetflix"> ${tr('Netflixの字幕を隠す', "Hide Netflix's subtitles")}</label>
+        <label><input type="checkbox" data-k="hideNetflix"> ${tr('元のプレイヤー字幕を隠す', 'Hide native player subtitles')}</label>
+        <label>${tr('字幕の背景', 'Subtitle backdrop')}
+          <select data-k="subBackdrop">
+            <option value="none" ${t2('なし（影のみ）', 'None (shadow only)')}>なし（影のみ）</option>
+            <option value="semi" ${t2('半透明ブラック', 'Semi-transparent dark')}>半透明ブラック</option>
+            <option value="opaque" ${t2('不透明ブラック（焼込み字幕を隠す）', 'Opaque black (covers burned-in subs)')}>不透明ブラック（焼込み字幕を隠す）</option>
+          </select>
+        </label>
+        <label>${tr('字幕の大きさ', 'Subtitle size')} <select data-k="subSize"><option value="0.8" ${t2('小', 'Small')}>小</option><option value="1" ${t2('中', 'Medium')}>中</option><option value="1.25" ${t2('大', 'Large')}>大</option><option value="1.5" ${t2('特大', 'Extra large')}>特大</option></select></label>
+        <label>${tr('字幕の位置（縦）', 'Vertical position')}
+          <span class="nds-pos-row">
+            <input type="range" min="0" max="45" step="1" data-k="subPos">
+            <span class="nds-pos-val">9%</span>
+          </span>
+        </label>
         <label><input type="checkbox" data-k="autoPause"> ${tr('1文ごとに自動一時停止 (Q)', 'Pause after each line (Q)')}</label>
         <label><input type="checkbox" data-k="hoverPause"> ${tr('カーソルで一時停止（字幕の単語・右のパネル）', 'Pause while the cursor is on a word or the panel')}</label>
-        <label><input type="checkbox" data-k="shrinkVideo"> ${tr('パネルを開いている間は動画を左に縮める', 'Shrink the video beside the open panel')}</label>
-        <label>${tr('字幕の大きさ', 'Subtitle size')} <select data-k="subSize"><option value="0.8" ${t2('小', 'Small')}>小</option><option value="1" ${t2('中', 'Medium')}>中</option><option value="1.25" ${t2('大', 'Large')}>大</option><option value="1.5" ${t2('特大', 'Extra large')}>特大</option></select></label>
-        <label>${tr('字幕の位置', 'Subtitle position')} <select data-k="subPos"><option value="4" ${t2('一番下', 'Bottom')}>一番下</option><option value="9" ${t2('下', 'Low')}>下</option><option value="18" ${t2('少し上', 'Higher')}>少し上</option><option value="28" ${t2('上', 'High')}>上</option></select></label>
-        <div class="nds-gk">${tr('単語の解説：', 'Word explanations: ')}<span class="nds-gstate"></span> <button class="nds-gset">${tr('APIキーを設定', 'Set an API key')}</button></div>
-        <div class="nds-keys">${tr('、前の文 ／ 。もう一度 ／ ・次の文 ／ R この文をリピート ／ J 日本語を見る ／ Q 1文ごとに止める ／ P パネル',
-          ', previous line / . again / / next line / R repeat this line / J show the translation / Q stop after each line / P panel')}</div>
+        ${SITE === 'netflix' ? `<label><input type="checkbox" data-k="shrinkVideo"> ${tr('パネルを開いている間は動画を左に縮める', 'Shrink the video beside the open panel')}</label>` : ''}
+        <div class="nds-gk">${tr('AI（直訳・単語解説）：', 'AI (literal & explanations): ')}<span class="nds-gstate"></span> <button class="nds-gset">${tr('APIキーを設定', 'Set an API key')}</button></div>
+        <div class="nds-keys">${tr('、前の文 ／ 。もう一度 ／ ・次の文 ／ R リピート ／ J 日本語 ／ Q 自動停止 ／ P パネル ／ [ ] 字幕ずれ±0.1s',
+          ', prev / . again / / next / R repeat / J show translation / Q auto-pause / P panel / [ ] offset ±0.1s')}</div>
       </div>
       <div class="nds-status"></div>
       <div class="nds-list"></div>
@@ -95,11 +295,17 @@
       <div class="nds-hist" hidden></div>
     </div>
     <button id="nds-open" ${tt('字幕パネル (P)', 'Subtitle panel (P)')}>${tr('字', 'Aa')}</button>
-    <div id="nds-pop" hidden></div>`;
+    <div id="nds-pop" hidden></div>
+    <div id="nds-drop-overlay">${tr('📂 字幕ファイル (.srt / .vtt / .ttml) をドロップして読み込み', '📂 Drop a subtitle file (.srt / .vtt / .ttml) to load')}</div>`;
 
+  const subWrap = $('#nds-sub', root);
   const subEn = $('.nds-en', root), subJa = $('.nds-ja', root), panel = $('#nds-panel', root);
   const list = $('.nds-list', root), savedBox = $('.nds-saved', root), quizBox = $('.nds-quiz', root), histBox = $('.nds-hist', root), pop = $('#nds-pop', root);
-  const statusEl = $('.nds-status', root), settingsBox = $('.nds-settings', root);
+  const statusEl = $('.nds-status', root), settingsBox = $('.nds-settings', root), extBox = $('.nds-ext', root);
+  const extFileInput = $('.nds-ext-input', root), extDrop = $('.nds-ext-drop', root), extFileRow = $('.nds-ext-file', root);
+  const extNameEl = $('.nds-ext-name', root), extOffEl = $('.nds-ext-off', root), extCoverBtn = $('.nds-ext-cover', root);
+  const posValEl = $('.nds-pos-val', root);
+
   function applyUiLang() {
     const k = isJa() ? 'ja' : 'en';
     root.querySelectorAll('[data-ja]').forEach(e => { e.textContent = e.dataset[k]; });
@@ -112,49 +318,115 @@
     const host = document.fullscreenElement || document.body;
     if (host && root.parentNode !== host) host.appendChild(root);
   }
-  document.addEventListener('fullscreenchange', mount);
+  document.addEventListener('fullscreenchange', () => { mount(); syncSubViewport(); });
+
+  function syncSubViewport() {
+    const v = video();
+    const fs = !!document.fullscreenElement;
+    root.classList.toggle('nds-yt-inline', SITE === 'youtube' && !fs);
+    if (!v || SITE === 'netflix' || fs) {
+      subWrap.style.left = '';
+      subWrap.style.right = '';
+      subWrap.style.bottom = '';
+      subWrap.style.display = '';
+      return;
+    }
+    const anchorEl = (SITE === 'youtube' && document.getElementById('movie_player')) || v;
+    const r = anchorEl.getBoundingClientRect();
+    const coversViewport = r.width >= window.innerWidth * 0.88 && r.height >= window.innerHeight * 0.85;
+    if (coversViewport) {
+      subWrap.style.left = '';
+      subWrap.style.right = '';
+      subWrap.style.bottom = '';
+      subWrap.style.display = '';
+      return;
+    }
+    if (r.width < 120 || r.height < 80 || r.bottom < 40 || r.top > window.innerHeight - 40) {
+      subWrap.style.display = 'none';
+      return;
+    }
+    const panelRight = S.settings.panel ? 280 : 0;
+    const pct = Math.max(0, Math.min(45, Number(S.settings.subPos) || 9));
+    subWrap.style.display = '';
+    subWrap.style.left = Math.max(0, Math.round(r.left)) + 'px';
+    subWrap.style.right = Math.max(panelRight, Math.round(window.innerWidth - r.right)) + 'px';
+    subWrap.style.bottom = Math.max(8, Math.round(window.innerHeight - r.bottom + r.height * pct / 100)) + 'px';
+  }
+  window.addEventListener('resize', syncSubViewport, { passive: true });
+  window.addEventListener('scroll', syncSubViewport, { passive: true });
 
   function applySettings() {
-    document.documentElement.classList.toggle('nds-hide-nf', !!(S.settings.hideNetflix && S.source === 'track' && S.cues.length));
+    const hasCues = (S.source === 'track' || S.source === 'external') && S.cues.length > 0;
+    document.documentElement.classList.toggle('nds-hide-nf', !!(S.settings.hideNetflix && hasCues));
     root.classList.toggle('nds-noja', !S.settings.showJa);
     root.classList.toggle('nds-ja-bottom', !!S.settings.jaBottom);
     root.classList.toggle('nds-ja-blur', !!S.settings.jaBlur);
     root.classList.toggle('nds-panel-on', !!S.settings.panel);
-    // opt-in: shrink the video into the space beside the panel (off: the panel overlaps it)
-    document.documentElement.classList.toggle('nds-panel-open', !!(S.settings.panel && S.settings.shrinkVideo));
+    root.classList.toggle('nds-bg-semi', S.settings.subBackdrop === 'semi');
+    root.classList.toggle('nds-bg-opaque', S.settings.subBackdrop === 'opaque');
+    extCoverBtn.classList.toggle('on', S.settings.subBackdrop === 'opaque');
+    // opt-in: shrink Netflix video into the space beside the panel
+    document.documentElement.classList.toggle('nds-panel-open', !!(SITE === 'netflix' && S.settings.panel && S.settings.shrinkVideo));
     root.style.setProperty('--nds-sub-scale', S.settings.subSize);
     root.style.setProperty('--nds-sub-bottom', S.settings.subPos + 'vh');
+    posValEl.textContent = S.settings.subPos + '%';
     settingsBox.querySelectorAll('[data-k]').forEach(i => {
       if (i.type === 'checkbox') i.checked = !!S.settings[i.dataset.k]; else i.value = S.settings[i.dataset.k];
     });
+    syncSubViewport();
   }
+
+  settingsBox.addEventListener('input', e => {
+    if (e.target.dataset.k === 'subPos') {
+      S.settings.subPos = e.target.value;
+      root.style.setProperty('--nds-sub-bottom', S.settings.subPos + 'vh');
+      posValEl.textContent = S.settings.subPos + '%';
+      syncSubViewport();
+    }
+  });
   settingsBox.addEventListener('change', e => {
     const k = e.target.dataset.k; if (!k) return;
-    S.settings[k] = e.target.type === 'checkbox' ? e.target.checked : e.target.value; saveSettings(); applySettings();
-    if (k === 'jaOfficial') applyJaMode();
-    if (k === 'hideSdh') S.movieId = null; // rebuild the lines: the 100 ms tick restarts this movie
+    S.settings[k] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+    if (k === 'jaMode') S.settings.jaOfficial = S.settings.jaMode === 'official';
+    saveSettings(); applySettings();
+    if (k === 'jaMode') applyJaMode();
+    if (k === 'hideSdh') {
+      if (S.source === 'external' && S.extSub) loadExternalText(S.extSub.name, S.extSub.text, S.offsetMs, false);
+      else S.movieId = null; // rebuild lines on next tick
+    }
     if (k === 'lang') onLangChange();
   });
-  // Another language: new translations (the lines are rebuilt), a new on-device
-  // translator and AI session, and the UI text.
+
   function onLangChange() {
     applyUiLang();
     S.translator = null; lmBase = null; lmState = 'unknown'; ctxCache.clear(); defCache.clear();
-    S.movieId = null;
+    if (S.source === 'external' && S.extSub) {
+      S.cues.forEach(c => { c.ja = ''; c.jaLit = ''; c.jaMt = ''; });
+      applyJaMode();
+    } else {
+      S.movieId = null;
+    }
     if (!savedBox.hidden) renderSaved();
     if (!quizBox.hidden) nextQuiz();
     if (!histBox.hidden) renderHistory();
   }
+
   // The AI keys are entered on the extension's options page and never come into this
-  // page: background.js holds them (keystore.js). Here we only get the flag nds_ai saying
-  // which AI is set up: Claude, else Gemini, else Chrome's built-in model.
+  // page: background.js holds them (keystore.js).
   const setAi = ai => {
+    const prev = S.ai;
     S.ai = ai || '';
-    $('.nds-gstate', root).textContent = { claude: 'Claude Haiku', gemini: L('Gemini（無料枠）', 'Gemini (free tier)'), '': L('Chrome 内蔵AI', "Chrome's built-in AI") }[S.ai];
+    $('.nds-gstate', root).textContent = {
+      claude: 'Claude Haiku',
+      gemini: L('Gemini（無料枠）', 'Gemini (free tier)'),
+      '': L('未設定（無料機械翻訳＋内蔵AI）', 'None (free MT + built-in AI)'),
+    }[S.ai];
     ctxCache.clear();
+    if (prev !== S.ai && S.cues.length && S.settings.jaMode === 'literal') applyJaMode();
   };
   $('.nds-gset', root).onclick = () => (alive() ? chrome.runtime.sendMessage({ type: 'openOptions' }) : orphaned());
   chrome.storage.onChanged.addListener(ch => { if (ch.nds_ai) setAi(ch.nds_ai.newValue); });
+  $('.nds-extbtn', root).onclick = () => { extBox.hidden = !extBox.hidden; };
   $('.nds-gear', root).onclick = () => { settingsBox.hidden = !settingsBox.hidden; };
   $('.nds-close', root).onclick = () => togglePanel(false);
   $('#nds-open', root).onclick = () => togglePanel(true);
@@ -168,19 +440,150 @@
     savedBox.hidden = b.dataset.tab !== 'saved';
     quizBox.hidden = b.dataset.tab !== 'quiz';
     histBox.hidden = b.dataset.tab !== 'hist';
-    if (quizBox.hidden) { S.playUntil = 0; root.classList.remove('nds-listening'); } // left a listening question
+    if (quizBox.hidden) { S.playUntil = 0; root.classList.remove('nds-listening'); }
     if (!savedBox.hidden) renderSaved();
     if (!quizBox.hidden) nextQuiz();
     if (!histBox.hidden) renderHistory();
   });
-  // stop Netflix from treating clicks/keys inside our UI as player input
+  // stop player from treating clicks/keys inside our UI as player input
   for (const ev of ['click', 'mousedown', 'mouseup', 'dblclick', 'wheel']) {
     panel.addEventListener(ev, e => e.stopPropagation());
     pop.addEventListener(ev, e => e.stopPropagation());
-    $('#nds-sub', root).addEventListener(ev, e => e.stopPropagation());
+    subWrap.addEventListener(ev, e => e.stopPropagation());
   }
 
   function setStatus(s) { S.status = s; statusEl.textContent = s; statusEl.hidden = !s; }
+
+  // ---------- external subtitle loader (.srt / .vtt / .ttml) & timing offset ----------
+  function updateExtUi() {
+    extOffEl.textContent = fmtOffset(S.offsetMs);
+    if (S.extSub) {
+      extFileRow.hidden = false;
+      extNameEl.textContent = `${S.extSub.name} (${S.cues.length})`;
+      extNameEl.title = S.extSub.name;
+    } else {
+      extFileRow.hidden = true;
+      extNameEl.textContent = '';
+    }
+  }
+
+  function adjustOffset(deltaMs, absolute = false) {
+    S.offsetMs = absolute ? deltaMs : S.offsetMs + deltaMs;
+    if (S.cues.length) {
+      S.cues = N.applyOffset(S.cues, S.offsetMs);
+      S.idx = -1;
+      renderList();
+      renderSub();
+    }
+    updateExtUi();
+    flash(L('字幕タイミング ', 'Subtitle offset ') + fmtOffset(S.offsetMs));
+    if (S.extSub && S.movieId && alive()) {
+      sendBg({ type: 'extSubSet', movieId: S.movieId, payload: { name: S.extSub.name, text: S.extSub.text, offsetMs: S.offsetMs } }).catch(() => {});
+    }
+  }
+
+  function loadExternalText(name, text, offsetMs = 0, persist = true) {
+    const parsed = N.parseSubtitles(text);
+    const cleaned = parsed.map(c => ({
+      rawStart: c.start, rawEnd: c.end, start: c.start, end: c.end,
+      en: spoken(c.text), ja: '', jaLit: '', jaMt: '', jaNf: '',
+    })).filter(c => c.en);
+    if (!cleaned.length) {
+      setStatus(L('字幕を読み込めませんでした（.srt / .vtt / .ttml 形式を確認してください）', 'Could not parse subtitles (check .srt / .vtt / .ttml format)'));
+      return false;
+    }
+    S.extSub = { name: name || 'external.srt', text };
+    S.offsetMs = Number(offsetMs) || 0;
+    S.cues = N.applyOffset(cleaned, S.offsetMs);
+    S.source = 'external';
+    S.hasOfficialJa = false;
+    S.idx = -1;
+    setStatus('');
+    extBox.hidden = false;
+    updateExtUi();
+    applyJaMode();
+    applySettings();
+    if (persist && S.movieId && alive()) {
+      sendBg({ type: 'extSubSet', movieId: S.movieId, payload: { name: S.extSub.name, text: S.extSub.text, offsetMs: S.offsetMs } }).catch(() => {});
+    }
+    return true;
+  }
+
+  async function handleSubtitleFile(file) {
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const text = N.decodeSubtitleBuffer(buf);
+      if (loadExternalText(file.name, text, 0, true)) {
+        flash(L(`外部字幕を読み込みました（${S.cues.length}行）`, `Loaded ${S.cues.length} subtitle lines`));
+      }
+    } catch (e) {
+      console.warn('[NDS] external file load failed', e);
+      setStatus(L('字幕ファイルの読み込みに失敗しました', 'Failed to read subtitle file'));
+    }
+  }
+
+  extDrop.onclick = () => extFileInput.click();
+  extFileInput.onchange = () => {
+    const f = extFileInput.files[0];
+    extFileInput.value = '';
+    handleSubtitleFile(f);
+  };
+  $('.nds-ext-clear', root).onclick = () => {
+    const id = S.movieId;
+    S.extSub = null; S.offsetMs = 0;
+    if (id && alive()) sendBg({ type: 'extSubSet', movieId: id, payload: null }).catch(() => {});
+    updateExtUi();
+    S.movieId = null; // reload native tracks if any
+  };
+  extBox.querySelectorAll('.nds-off').forEach(b => {
+    b.onclick = () => adjustOffset(Number(b.dataset.d));
+  });
+  extOffEl.onclick = () => adjustOffset(0, true);
+  $('.nds-ext-search', root).onclick = () => {
+    const q = (S.title || readTitle() || '').replace(/\s*\([^)]*字幕[^)]*\)\s*/g, '').replace(/\s*-\s*Season.*$/i, '').trim();
+    const url = q
+      ? `https://www.opensubtitles.com/en/search-all/q-${encodeURIComponent(q)}/`
+      : 'https://www.opensubtitles.com/';
+    window.open(url, '_blank', 'noopener');
+  };
+  extCoverBtn.onclick = () => {
+    S.settings.subBackdrop = S.settings.subBackdrop === 'opaque' ? 'none' : 'opaque';
+    saveSettings();
+    applySettings();
+    flash(S.settings.subBackdrop === 'opaque'
+      ? L('不透明背景 ON（焼込み字幕をカバー）', 'Opaque backdrop: ON')
+      : L('不透明背景 OFF', 'Opaque backdrop: OFF'));
+  };
+
+  // Drag-and-drop (.srt / .vtt / .ttml / .dfxp) onto the panel or active player window
+  let dragDepth = 0;
+  const hasFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+  window.addEventListener('dragenter', e => {
+    if (!watchId() || !hasFiles(e)) return;
+    dragDepth++;
+    root.classList.add('nds-dragging');
+  });
+  window.addEventListener('dragover', e => {
+    if (!watchId() || !hasFiles(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  });
+  window.addEventListener('dragleave', e => {
+    if (!hasFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) root.classList.remove('nds-dragging');
+  });
+  window.addEventListener('drop', e => {
+    dragDepth = 0;
+    root.classList.remove('nds-dragging');
+    if (!watchId() || !e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
+    const f = e.dataTransfer.files[0];
+    if (!/\.(?:srt|vtt|ttml2?|dfxp|xml|txt)$/i.test(f.name)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    handleSubtitleFile(f);
+  });
 
   // ---------- subtitle list ----------
   function renderList() {
@@ -194,11 +597,21 @@
     const row = e.target.closest('.nds-row'); if (!row) return;
     seekToCue(+row.dataset.k);
   });
+  let scrollPumpTimer = null;
+  list.addEventListener('scroll', () => {
+    if (S.jaSource !== 'literal') return;
+    clearTimeout(scrollPumpTimer);
+    scrollPumpTimer = setTimeout(() => {
+      const lr = list.getBoundingClientRect();
+      const firstVisible = Array.from(list.querySelectorAll('.nds-row')).find(r => r.getBoundingClientRect().bottom >= lr.top);
+      if (firstVisible) pumpTranslations(+firstVisible.dataset.k);
+    }, 250);
+  }, { passive: true });
+
   function updateRowJa(k) {
     const r = list.querySelector(`.nds-row[data-k="${k}"] .nds-rja`);
     if (r) r.textContent = (S.cues[k].ja || '').replace(/\n/g, ' ');
   }
-  // The current (highlighted) row is always kept in the middle of the list.
   function scrollToActive(force) {
     const r = S.settings.panel && list.querySelector('.nds-row.on');
     if (!r) return;
@@ -213,8 +626,6 @@
     subEn.innerHTML = wordsHtml(c.en.split('\n')).map(h => '<div>' + h + '</div>').join('');
     subJa.textContent = c.ja || '';
   }
-  // Lines of English as hoverable word spans; data-i numbers the words across all lines.
-  // the line as shown: without sound descriptions etc. unless the setting is off
   const spoken = text => (S.settings.hideSdh ? N.stripSdh(text) : text);
 
   // Saved single words are underlined wherever they come up again (any inflection).
@@ -223,7 +634,7 @@
     S.savedWords = new Set(S.saved.map(x => x.head.toLowerCase()).filter(h => !h.includes(' ')));
     updateDueBadge();
     if (!S.cues.length) return;
-    renderSub(); renderList(); S.idx = -1; // the 100 ms tick re-marks the current row
+    renderSub(); renderList(); S.idx = -1;
   }
 
   function wordsHtml(lines) {
@@ -238,21 +649,23 @@
     return ans;
   }
 
+  let tickCount = 0;
   setInterval(() => {
     const id = watchId();
     root.style.display = id ? '' : 'none';
-    if (!id) document.documentElement.classList.remove('nds-panel-open'); // startMovie → applySettings puts it back
+    if (!id) document.documentElement.classList.remove('nds-panel-open');
     document.documentElement.classList.toggle('nds-active', !!id);
     if (!id) return;
     mount();
-    const titleEl = document.querySelector('[data-uia="video-title"]');
-    if (titleEl) S.title = titleEl.innerText.replace(/\s*\n\s*/g, ' ').trim();
+    if (++tickCount % 5 === 0) syncSubViewport();
+    const title = readTitle();
+    if (title) S.title = title;
     if (id !== S.movieId) startMovie(id);
     if (!S.cues.length) return;
     const v = video(); if (!v) return;
     const t = nowMs();
-    if (S.playUntil && t >= S.playUntil) { v.pause(); S.playUntil = 0; } // end of a listening-quiz clip
-    // R: loop one line (going far from it, e.g. with Netflix's own seek bar, ends the loop)
+    if (S.playUntil && t >= S.playUntil) { v.pause(); S.playUntil = 0; }
+    // R: loop one line
     if (S.repeat >= 0 && !v.paused) {
       const c = S.cues[S.repeat];
       if (!c || t < c.start - 2000 || t > c.end + 2000) setRepeat(-1);
@@ -264,12 +677,12 @@
       if (t >= c.end - 60 && t < c.end + 400) { v.pause(); S.pausedAt = S.idx; }
     }
     let k = currentIndex(t);
-    if (S.hold) { // right after a jump: keep the target line even if Netflix landed a bit early
+    if (S.hold) {
       if (Date.now() > S.hold.until || k >= S.hold.idx) S.hold = null; else k = S.hold.idx;
     }
     if (k !== S.idx) {
       S.idx = k;
-      root.classList.remove('nds-reveal'); // J shows the Japanese of one line only
+      root.classList.remove('nds-reveal');
       renderSub();
       list.querySelectorAll('.nds-row.on').forEach(r => r.classList.remove('on'));
       const row = list.querySelector(`.nds-row[data-k="${k}"]`);
@@ -280,62 +693,244 @@
     root.classList.toggle('nds-gap', S.idx >= 0 && t > S.cues[S.idx].end + 800);
   }, 100);
 
-  // ---------- loading subtitles ----------
+  // ---------- loading subtitles (Netflix, YouTube, Prime Video) ----------
   window.addEventListener('message', ev => {
-    if (ev.source !== window || !ev.data || ev.data.__nds !== 'tracks') return;
-    const { movieId, tracks } = ev.data;
-    if (!movieId || !tracks.length) return;
-    S.tracksByMovie[movieId] = tracks;
-    S.lastTracksMovie = movieId;
-    if (S.movieId !== movieId || S.loadingId === movieId) return;
-    if (S.source !== 'track') loadTracks(movieId);
-    // the Japanese track can get its URL after the English one: pick it up late
-    else if (!S.hasOfficialJa) loadJa(movieId).then(ok => { if (ok && S.settings.jaOfficial) applyJaMode(); });
+    if (ev.source !== window || !ev.data) return;
+    const d = ev.data;
+    if (d.__nds === 'tracks') {
+      const movieId = d.movieId || (SITE === 'prime' ? watchId() : '');
+      const tracks = d.tracks || [];
+      if (SITE === 'prime') {
+        if (d.movieId) S.primeMeta.movieId = d.movieId;
+        if (d.title) S.primeMeta.title = d.title;
+      }
+      if (!movieId) return;
+      if (tracks.length) {
+        S.tracksByMovie[movieId] = tracks;
+        S.lastTracksMovie = movieId;
+      }
+      if (d.title && S.movieId === movieId) S.title = d.title;
+      if (S.movieId !== movieId || S.loadingId === movieId || S.source === 'external') return;
+      if (S.source !== 'track') {
+        if (tracks.length) loadTracks(movieId);
+        else if (SITE === 'youtube') setStatus(L('この動画には英語字幕が見つかりませんでした（📄から外部字幕も読めます）', 'No English subtitles found (you can load an .srt/.vtt via 📄)'));
+      } else if (!S.hasOfficialJa) {
+        loadJa(movieId).then(ok => { if (ok && S.settings.jaMode === 'official') applyJaMode(); });
+      }
+      return;
+    }
+
+    // YouTube live /api/timedtext response captured from the page's own player
+    if (d.__nds === 'yt_timedtext' && SITE === 'youtube') {
+      const mid = d.movieId || watchId();
+      if (!mid || !d.body) return;
+      const listForMovie = S.ytTimedtextByMovie[mid] || (S.ytTimedtextByMovie[mid] = []);
+      listForMovie.push(d);
+      if (S.movieId !== mid || S.source === 'external') return;
+      const isEn = /^en/i.test(d.lang || '') && !d.tlang;
+      const isTlang = d.tlang && d.tlang.toLowerCase().startsWith(lang().split('-')[0]);
+      if (isEn && (S.source !== 'track' || (!d.kind && S.isAsrTrack))) {
+        const parsed = N.parseSubtitles(d.body);
+        if (parsed.length) installTrackCues(mid, parsed, d.kind === 'asr');
+      } else if (isTlang) {
+        const parsed = N.parseSubtitles(d.body);
+        if (parsed.length) S.ytTlangCues = parsed;
+      }
+      return;
+    }
+
+    // Prime Video direct subtitle response captured from network
+    if (d.__nds === 'prime_sub_body' && SITE === 'prime') {
+      S.primeSubBodies.push({ url: d.url, text: d.text, at: Date.now() });
+      if (S.primeSubBodies.length > 10) S.primeSubBodies.shift();
+      if (S.movieId && S.source === 'none') tryPrimeCapturedBodies(S.movieId);
+      return;
+    }
+
+    // Prime Video performance resource URLs scan
+    if (d.__nds === 'prime_resource_urls' && SITE === 'prime' && Array.isArray(d.urls)) {
+      if (S.movieId && S.source === 'none') tryPrimeResourceUrls(S.movieId, d.urls);
+    }
   });
 
-  let domTimer = null;
-  function startMovie(id) {
-    S.movieId = id; S.cues = []; S.idx = -1; S.source = 'none'; S.jaSource = 'none'; S.hasOfficialJa = false; S.pausedAt = -1; S.hold = null; if (S.repeat >= 0) setRepeat(-1);
-    list.innerHTML = ''; renderSub(); applySettings();
-    setStatus(L('字幕を読み込み中…', 'Loading subtitles…'));
-    clearTimeout(domTimer);
-    if (S.tracksByMovie[id]) loadTracks(id);
-    domTimer = setTimeout(() => { if (S.movieId === id && S.source === 'none') startDomMode(); }, 9000);
+  function looksEnglish(cues) {
+    const sample = cues.slice(0, 12).map(c => c.text).join(' ');
+    const asciiLetters = (sample.match(/[A-Za-z]/g) || []).length;
+    const jpChars = (sample.match(/[ぁ-んァ-ン一-龥]/g) || []).length;
+    return asciiLetters > 20 && asciiLetters > jpChars * 2;
   }
 
-  function pickTrack(tracks, lang) {
-    const c = tracks.filter(t => t.lang.toLowerCase().startsWith(lang) && !t.forced);
-    c.sort((a, b) => (a.type === 'subtitles' ? 0 : 1) - (b.type === 'subtitles' ? 0 : 1));
+  function tryPrimeCapturedBodies(id) {
+    for (let i = S.primeSubBodies.length - 1; i >= 0; i--) {
+      const parsed = N.parseSubtitles(S.primeSubBodies[i].text);
+      if (parsed.length && looksEnglish(parsed)) {
+        installTrackCues(id, parsed, false);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function tryPrimeResourceUrls(id, urls) {
+    for (const url of urls.slice(-4).reverse()) {
+      if (S.movieId !== id || S.source !== 'none') return;
+      try {
+        const text = await fetchText(url);
+        const parsed = N.parseSubtitles(text);
+        if (parsed.length && looksEnglish(parsed)) {
+          installTrackCues(id, parsed, false);
+          return;
+        }
+      } catch (e) { /* ignore */ }
+    }
+  }
+
+  let fallbackTimer = null;
+  function startMovie(id) {
+    S.movieId = id; S.cues = []; S.idx = -1; S.source = 'none'; S.jaSource = 'none';
+    S.hasOfficialJa = false; S.isAsrTrack = false; S.ytTlangCues = null;
+    S.extSub = null; S.offsetMs = 0; S.pausedAt = -1; S.hold = null;
+    if (S.repeat >= 0) setRepeat(-1);
+    list.innerHTML = ''; renderSub(); updateExtUi(); applySettings();
+    extBox.hidden = true;
+    setStatus(L('字幕を読み込み中…', 'Loading subtitles…'));
+    clearTimeout(fallbackTimer);
+
+    // First check if a saved external .srt/.vtt exists for this video (e.g. Prime Video Japan)
+    const initNative = () => {
+      if (S.movieId !== id || S.source === 'external') return;
+      if (S.tracksByMovie[id] && S.tracksByMovie[id].length) {
+        loadTracks(id);
+      } else if (SITE === 'youtube' && S.ytTimedtextByMovie[id]) {
+        const enHit = S.ytTimedtextByMovie[id].find(x => /^en/i.test(x.lang) && !x.tlang);
+        if (enHit) {
+          const parsed = N.parseSubtitles(enHit.body);
+          if (parsed.length) { installTrackCues(id, parsed, enHit.kind === 'asr'); return; }
+        }
+      } else if (SITE === 'prime') {
+        if (tryPrimeCapturedBodies(id)) return;
+        window.postMessage({ __nds: 'prime_scan_perf' }, '*');
+      }
+
+      const waitMs = SITE === 'prime' ? 4500 : SITE === 'youtube' ? 7000 : 9000;
+      fallbackTimer = setTimeout(() => {
+        if (S.movieId !== id || S.source !== 'none') return;
+        if (SITE === 'prime') {
+          extBox.hidden = false;
+          setStatus(L(
+            '英語字幕トラックが見つかりません。上の枠に英語の .srt / .vtt をドロップ（または選択）すると英語＋直訳日本語で再生できます。',
+            'No English track found. Drop or choose an English .srt / .vtt above for English + literal subtitles.'
+          ));
+        } else if (SITE === 'youtube') {
+          startDomMode();
+        } else {
+          startDomMode();
+        }
+      }, waitMs);
+    };
+
+    if (alive()) {
+      sendBg({ type: 'extSubGet', movieId: id })
+        .then(r => {
+          if (S.movieId !== id) return;
+          if (r && r.ok && r.sub && r.sub.text) {
+            if (loadExternalText(r.sub.name, r.sub.text, r.sub.offsetMs, false)) return;
+          }
+          initNative();
+        })
+        .catch(() => initNative());
+    } else {
+      initNative();
+    }
+  }
+
+  function pickTrack(tracks, langPrefix) {
+    const lp = String(langPrefix || '').toLowerCase();
+    const c = tracks.filter(t => String(t.lang || '').toLowerCase().startsWith(lp) && !t.forced);
+    c.sort((a, b) => {
+      const rank = t => (t.type === 'subtitles' ? 0 : t.type === 'closedcaptions' ? 1 : t.type === 'asr' ? 2 : 3);
+      return rank(a) - rank(b);
+    });
     return c[0];
   }
   function pickUrl(track) {
-    const order = ['webvtt-lssdh-ios8', 'dfxp-ls-sdh', 'simplesdh', 'imsc1.1'];
-    for (const p of order) if (track.urls[p]) return track.urls[p];
-    const any = Object.keys(track.urls).find(p => !/cmisc|image/i.test(p));
+    const order = ['json3', 'webvtt-lssdh-ios8', 'webvtt', 'vtt', 'dfxp-ls-sdh', 'ttmlv2', 'ttml2', 'ttml', 'dfxp', 'simplesdh', 'imsc1.1', 'xml'];
+    for (const p of order) if (track.urls && track.urls[p]) return track.urls[p];
+    const any = track.urls && Object.keys(track.urls).find(p => !/cmisc|image/i.test(p));
     return any ? track.urls[any] : null;
   }
   async function loadSub(track) {
-    const url = track && pickUrl(track);
-    if (!url) return null;
-    const cues = N.parseSubtitles(await fetchText(url));
-    return cues.length ? cues : null;
+    if (!track || !track.urls) return null;
+    const primary = pickUrl(track);
+    const urls = [primary, ...(Object.values(track.urls).filter(u => u && u !== primary))];
+    for (const url of urls) {
+      try {
+        const text = await fetchSubUrl(url);
+        if (!text || !text.trim()) continue;
+        const cues = N.parseSubtitles(text);
+        if (cues.length) return cues;
+      } catch (e) { /* try next format URL */ }
+    }
+    return null;
+  }
+
+  function installTrackCues(id, rawCues, isAsr) {
+    if (S.movieId !== id || S.source === 'external') return;
+    const cleaned = rawCues.map(c => ({
+      rawStart: c.start, rawEnd: c.end, start: c.start, end: c.end,
+      en: spoken(c.text), ja: '', jaLit: '', jaMt: '', jaNf: '',
+    })).filter(c => c.en);
+    if (!cleaned.length) return;
+    S.cues = S.offsetMs ? N.applyOffset(cleaned, S.offsetMs) : cleaned;
+    S.source = 'track';
+    S.isAsrTrack = !!isAsr;
+    S.idx = -1;
+    setStatus(isAsr ? L('英語の自動生成字幕を読み込みました', 'Loaded auto-generated English captions') : '');
+    applyJaMode();
+    applySettings();
+    checkPendingSeek(id);
   }
 
   async function loadTracks(id) {
     S.loadingId = id;
     try {
-      const en = await loadSub(pickTrack(S.tracksByMovie[id], 'en'));
-      if (S.movieId !== id) return;
-      if (!en) { setStatus(L('この作品は英語字幕が見つかりませんでした', 'No English subtitles for this title')); return; }
-      S.cues = en.map(c => ({ start: c.start, end: c.end, en: spoken(c.text), ja: '' })).filter(c => c.en);
-      S.source = 'track';
+      const tracks = S.tracksByMovie[id] || [];
+      const enTrack = pickTrack(tracks, 'en');
+      if (!enTrack) {
+        if (SITE === 'prime') {
+          extBox.hidden = false;
+          setStatus(L(
+            'この作品には英語字幕トラックがありません。上の枠に英語の .srt / .vtt を読み込むと英語＋直訳日本語を表示できます。',
+            'No English track on this title. Load an English .srt / .vtt above for dual subtitles.'
+          ));
+        } else {
+          setStatus(L('この作品は英語字幕が見つかりませんでした', 'No English subtitles for this title'));
+        }
+        return;
+      }
+      const en = await loadSub(enTrack);
+      if (S.movieId !== id || S.source === 'external') return;
+      if (!en) {
+        // On YouTube, direct timedtext fetch can return empty when POToken is required:
+        // trigger YouTube's own player to fetch English captions so our read-only observer catches it.
+        if (SITE === 'youtube' && !S.ytTriggerSent[id]) {
+          S.ytTriggerSent[id] = true;
+          window.postMessage({ __nds: 'yt_trigger_captions', lang: 'en' }, '*');
+          setStatus(L('YouTubeから英語字幕を取得中…', 'Fetching English captions from YouTube…'));
+          return;
+        }
+        setStatus(L('英語字幕の読み込みに失敗しました', 'Could not load English subtitles'));
+        return;
+      }
+      installTrackCues(id, en, !!enTrack.isAsr);
       const ja = await loadJa(id);
-      if (S.movieId !== id) return;
-      setStatus(!ja && S.settings.jaOfficial ? L('Netflixの日本語字幕がないため、機械翻訳を使います', 'Netflix has no subtitles in your language here, so machine translation is used') : '');
+      if (S.movieId !== id || S.source === 'external') return;
+      if (!ja && S.settings.jaMode === 'official') {
+        setStatus(L('公式の日本語字幕がないため、直訳／機械翻訳を使います', 'No official subtitles in your language here, using literal / machine translation'));
+      }
       applyJaMode(); applySettings();
-      checkPendingSeek(id);
     } catch (e) {
-      if (!alive()) return orphaned(); // extension reloaded: already told the user to reload the page
+      if (!alive()) return orphaned();
       console.warn('[NDS] subtitle load failed', e);
       setStatus(L('字幕の取得に失敗しました。ページを再読み込みしてください', 'Could not load the subtitles. Reload the page.'));
     } finally {
@@ -343,45 +938,74 @@
     }
   }
 
-  // Loads Netflix's Japanese subtitles into cue.jaNf; false when there are none (yet).
   async function loadJa(id) {
     let ja = null;
-    try { ja = await loadSub(pickTrack(S.tracksByMovie[id], N.netflixLang(lang()))); } catch (e) { /* machine translation still works */ }
+    try {
+      const tracks = S.tracksByMovie[id] || [];
+      const targetLang = SITE === 'netflix' ? N.netflixLang(lang()) : lang().split('-')[0];
+      ja = await loadSub(pickTrack(tracks, targetLang));
+    } catch (e) { /* literal / machine translation still works */ }
     if (!ja || S.movieId !== id || S.source !== 'track') return false;
     N.alignCues(S.cues, ja).forEach((t, k) => { S.cues[k].jaNf = t; });
     S.hasOfficialJa = true;
     return true;
   }
 
-  // Which Japanese to show: Netflix's official subtitles (natural but condensed) or
-  // machine translation (stiffer but follows the English line by line).
-  function applyJaMode() {
-    if (S.source !== 'track') return;
-    const official = S.settings.jaOfficial && S.hasOfficialJa;
-    S.jaSource = official ? 'netflix' : 'machine';
-    S.cues.forEach(c => { c.ja = (official ? c.jaNf : c.jaMt) || ''; });
-    S.idx = -1; renderList(); renderSub();
-    if (!official) startMachineTranslation();
+  // Fallback for YouTube tlang=<lang> when Google Translate fails/rate-limits
+  async function loadYoutubeTlangFallback() {
+    if (SITE !== 'youtube' || S.ytTlangCues) return S.ytTlangCues;
+    const tracks = S.tracksByMovie[S.movieId] || [];
+    const enTrack = pickTrack(tracks, 'en');
+    if (!enTrack || !enTrack.isTranslatable || !enTrack.urls || !enTrack.urls.xml) return null;
+    try {
+      const u = new URL(enTrack.urls.xml);
+      u.searchParams.set('tlang', lang());
+      u.searchParams.set('fmt', 'json3');
+      const text = await fetchSubUrl(u.toString());
+      const parsed = N.parseSubtitles(text);
+      if (parsed.length) S.ytTlangCues = parsed;
+    } catch (e) { /* ignore */ }
+    return S.ytTlangCues;
   }
 
-  // Fallback: read the lines Netflix itself renders (works without the track list,
-  // but the list only grows as you watch).
+  // Select which Japanese line to show:
+  // - 'official': platform's official subtitles (if available)
+  // - 'literal': AI literal Japanese (直訳日本語) with local caching + automatic fast MT fallback
+  // - 'machine': fast free machine translation (Google Translate / YouTube tlang / Chrome Translator)
+  function applyJaMode() {
+    if (S.source === 'none') return;
+    const mode = S.settings.jaMode || (S.settings.jaOfficial ? 'official' : 'literal');
+    const useOfficial = mode === 'official' && S.hasOfficialJa && S.source === 'track';
+    const useAiLiteral = mode === 'literal' && !!S.ai && aiLiteralOk();
+    S.jaSource = useOfficial ? 'official' : useAiLiteral ? 'literal' : 'machine';
+    S.cues.forEach(c => {
+      if (S.jaSource === 'official') c.ja = c.jaNf || '';
+      else if (S.jaSource === 'literal') c.ja = c.jaLit || c.jaMt || '';
+      else c.ja = c.jaMt || c.jaLit || '';
+    });
+    S.idx = -1; renderList(); renderSub();
+    if (!useOfficial) startTranslationPump();
+  }
+
+  // Fallback: read the lines the player itself renders (Netflix / YouTube DOM captions)
   function startDomMode() {
-    S.source = 'dom'; S.jaSource = 'machine';
-    setStatus(L('簡易モード：Netflixの字幕を英語にしてください（一覧は再生に合わせて増えます）', "Simple mode: set Netflix's subtitles to English (the list grows as it plays)"));
-    startMachineTranslation();
+    S.source = 'dom'; S.jaSource = (S.settings.jaMode === 'literal' && S.ai && aiLiteralOk()) ? 'literal' : 'machine';
+    setStatus(SITE === 'youtube'
+      ? L('簡易モード：YouTubeの字幕(CC)を英語にしてください（または📄から.srtを読み込み）', 'Simple mode: turn on English CC on YouTube (or load an .srt via 📄)')
+      : L('簡易モード：Netflixの字幕を英語にしてください（一覧は再生に合わせて増えます）', "Simple mode: set Netflix's subtitles to English (the list grows as it plays)"));
+    startTranslationPump();
     checkPendingSeek(S.movieId);
     let last = '';
     const obs = new MutationObserver(() => {
       if (S.source !== 'dom') { obs.disconnect(); return; }
-      const box = $('.player-timedtext');
+      const box = SITE === 'youtube' ? $('.ytp-caption-window-container') : $('.player-timedtext');
       const text = box ? spoken(N.cleanText(box.innerHTML)) : '';
       if (!text || text === last) return;
       last = text;
       const t = nowMs();
       const prev = S.cues[S.cues.length - 1];
       if (prev && prev.end > t) prev.end = t;
-      S.cues.push({ start: t, end: t + 4000, en: text, ja: '' });
+      S.cues.push({ rawStart: t, rawEnd: t + 4000, start: t, end: t + 4000, en: text, ja: '', jaLit: '', jaMt: '', jaNf: '' });
       S.cues.sort((a, b) => a.start - b.start);
       renderList(); S.idx = -1; pumpTranslations();
     });
@@ -416,31 +1040,34 @@
     }
   }
 
-  // ---------- machine translation (Google Translate, Chrome's translator as fallback) ----------
-  // Google's free endpoint picks up casual wording better than Chrome's on-device model.
-  // When it fails (rate limit etc.), use Chrome's translator for 10 minutes, then retry.
+  // ---------- translation pipeline (AI literal with IndexedDB cache + fast MT fallback) ----------
   const googleOk = () => Date.now() - S.googleFailedAt > 10 * 60 * 1000;
-  const startMachineTranslation = () => (googleOk() ? pumpTranslations() : initTranslator(false));
-  const googleTranslate = texts => !alive() ? (orphaned(), Promise.reject(new Error('extension reloaded'))) : new Promise((res, rej) =>
-    chrome.runtime.sendMessage({ type: 'gtranslate', texts, tl: lang() }, r => (r && r.ok ? res(r.texts) : rej(new Error(r ? r.error : 'no response')))));
+  const aiLiteralOk = () => Date.now() - S.aiLiteralFailedAt > 5 * 60 * 1000;
+  const startTranslationPump = () => {
+    if (S.jaSource === 'literal' && S.ai && aiLiteralOk()) return pumpTranslations();
+    return googleOk() ? pumpTranslations() : initTranslator(false);
+  };
+  const googleTranslate = texts => sendBg({ type: 'gtranslate', texts, tl: lang() })
+    .then(r => (r && r.ok && Array.isArray(r.texts) ? r.texts : Promise.reject(new Error(r ? r.error : 'no response'))));
 
-  // Dialogue cues ("-Hi.\n-Hey.") are translated one speaker at a time; other
-  // multi-line cues are a single sentence wrapped, so translate them joined.
   const unitsOf = en => {
     const lines = en.split('\n');
     return lines.length > 1 && lines.every(l => /^\s*-/.test(l)) ? lines : [lines.join(' ')];
   };
 
-  // Returns one Japanese string per English cue, or null while Chrome's translator
-  // is still being set up (initTranslator restarts the pump when it is ready).
-  async function translateBatch(ens) {
+  async function translateBatchFast(ens, batchCues) {
     const units = ens.map(unitsOf), flat = units.flat();
     let out = null;
     if (googleOk()) {
       try { out = await googleTranslate(flat); } catch (e) {
-        console.warn('[NDS] Google translate failed, using Chrome\'s translator', e);
+        console.warn('[NDS] Google translate failed, trying fallback', e);
         S.googleFailedAt = Date.now();
       }
+    }
+    // YouTube tlang fallback before Chrome's on-device translator
+    if (!out && SITE === 'youtube' && Array.isArray(batchCues) && batchCues.length) {
+      const tlangCues = await loadYoutubeTlangFallback();
+      if (tlangCues && tlangCues.length) return N.alignCues(batchCues, tlangCues);
     }
     if (!out) {
       if (!S.translator) { initTranslator(false); return null; }
@@ -451,36 +1078,138 @@
     return units.map(us => us.map(() => out[i++] || '').join('\n'));
   }
 
-  async function pumpTranslations() {
-    if (S.translating || S.jaSource !== 'machine' || (!googleOk() && !S.translator)) return;
+  async function translateBatchLiteralAi(ens, contextLines) {
+    const r = await sendBg({
+      type: 'translateLiteral',
+      provider: S.ai,
+      system: N.literalSystem(lang()),
+      prompt: N.literalPrompt(lang(), ens, contextLines),
+      schema: N.literalSchema(),
+      geminiSchema: N.geminiLiteralSchema(),
+      count: ens.length,
+    });
+    if (!r || !r.ok || typeof r.text !== 'string') throw new Error((r && r.error) || 'no literal response');
+    return N.parseLiteralResponse(r.text, ens.length);
+  }
+
+  const memCache = new Map();
+  async function readCache(keys) {
+    const out = {};
+    const missing = [];
+    for (const k of keys) {
+      if (memCache.has(k)) out[k] = memCache.get(k);
+      else missing.push(k);
+    }
+    if (missing.length && alive()) {
+      try {
+        const r = await sendBg({ type: 'cacheGet', keys: missing });
+        if (r && r.ok && r.hits) {
+          for (const [k, v] of Object.entries(r.hits)) {
+            memCache.set(k, v);
+            out[k] = v;
+          }
+        }
+      } catch (e) { /* cache unavailable; continue cleanly */ }
+    }
+    return out;
+  }
+  function writeCache(entries) {
+    const valid = {};
+    for (const [k, v] of Object.entries(entries)) {
+      if (v && v.trim()) { memCache.set(k, v); valid[k] = v; }
+    }
+    if (Object.keys(valid).length && alive()) {
+      sendBg({ type: 'cacheSet', entries: valid }).catch(() => {});
+    }
+  }
+
+  async function pumpTranslations(focusIdx) {
+    if (S.translating || (S.jaSource !== 'literal' && S.jaSource !== 'machine')) return;
+    if (S.jaSource === 'machine' && !googleOk() && !S.translator && SITE !== 'youtube') return;
     S.translating = true;
     const cues = S.cues;
+    const modeAtStart = S.jaSource;
+    const isAiLit = modeAtStart === 'literal' && !!S.ai && aiLiteralOk();
+    const field = isAiLit ? 'jaLit' : 'jaMt';
+    const cacheMode = isAiLit ? 'lit:' + S.ai : 'mt';
     let stale = false;
     try {
       for (;;) {
-        const from = Math.max(0, S.idx);
-        let k = cues.findIndex((c, j) => j >= from && !c.jaMt);
-        if (k < 0) k = cues.findIndex(c => !c.jaMt);
-        if (k < 0) break;
-        // this cue and the untranslated ones after it, up to ~1500 characters per request
-        const batch = [];
-        for (let j = k, len = 0; j < cues.length && !cues[j].jaMt && batch.length < 40; j++) {
-          len += cues[j].en.length;
-          if (batch.length && len > 1500) break;
-          batch.push(cues[j]);
+        const from = typeof focusIdx === 'number' ? Math.max(0, focusIdx) : Math.max(0, S.idx);
+        const batchIdx = N.planTranslationBatch(cues, from, {
+          field,
+          maxItems: isAiLit ? 20 : 30,
+          maxChars: 1500,
+          lookahead: isAiLit ? 45 : Infinity,
+        });
+        if (!batchIdx.length) break;
+
+        // 1) Check persistent local cache first (zero extra requests on rewinds/replays/reloads)
+        const keys = batchIdx.map(idx => N.translationCacheKey(S.movieId, lang(), cacheMode, cues[idx].en, idx > 0 ? cues[idx - 1].en : ''));
+        const cached = await readCache(keys);
+        if (S.cues !== cues || S.jaSource !== modeAtStart) { stale = true; break; }
+
+        const uncachedIdx = [];
+        const uncachedKeys = [];
+        batchIdx.forEach((idx, pos) => {
+          const hit = cached[keys[pos]];
+          if (hit) {
+            cues[idx][field] = hit;
+            cues[idx].ja = hit;
+            updateRowJa(idx);
+            if (idx === S.idx) subJa.textContent = hit;
+          } else {
+            uncachedIdx.push(idx);
+            uncachedKeys.push(keys[pos]);
+          }
+        });
+        if (!uncachedIdx.length) continue;
+
+        // 2) Translate only uncached cues (AI literal batch, with automatic fast MT fallback)
+        const uncachedCues = uncachedIdx.map(idx => cues[idx]);
+        const uncachedEns = uncachedCues.map(c => c.en);
+        let out = null;
+        let usedAi = false;
+        if (isAiLit) {
+          const first = uncachedIdx[0];
+          const contextLines = [first > 1 ? cues[first - 2].en : '', first > 0 ? cues[first - 1].en : ''].filter(Boolean);
+          try {
+            out = await translateBatchLiteralAi(uncachedEns, contextLines);
+            usedAi = true;
+          } catch (e) {
+            console.warn('[NDS] AI literal batch failed, falling back to fast MT', e);
+            S.aiLiteralFailedAt = Date.now();
+            out = await translateBatchFast(uncachedEns, uncachedCues);
+          }
+        } else {
+          out = await translateBatchFast(uncachedEns, uncachedCues);
         }
-        const out = await translateBatch(batch.map(c => c.en));
-        // the movie changed while translating: drop the result and start over on the new cues
+
         if (S.cues !== cues) { stale = true; break; }
         if (!out) break;
-        batch.forEach((c, i) => { c.jaMt = out[i] || ' '; });
-        if (S.jaSource !== 'machine') break; // switched to Netflix's Japanese meanwhile
-        for (const c of batch) {
-          c.ja = c.jaMt;
-          const i = cues.indexOf(c); // DOM mode may have re-sorted the list in the meantime
-          updateRowJa(i);
-          if (i === S.idx) subJa.textContent = c.ja;
-        }
+
+        const toCache = {};
+        uncachedIdx.forEach((idx, pos) => {
+          const text = out[pos] || ' ';
+          if (usedAi) {
+            cues[idx].jaLit = text;
+            toCache[uncachedKeys[pos]] = text;
+          } else {
+            cues[idx].jaMt = text;
+            // If AI failed and we fell back, fill jaLit only in memory (do not cache MT under AI key)
+            if (isAiLit) cues[idx].jaLit = text;
+            else toCache[uncachedKeys[pos]] = text;
+          }
+          if (S.jaSource === modeAtStart) {
+            cues[idx].ja = text;
+            const curPos = cues.indexOf(cues[idx]);
+            updateRowJa(curPos);
+            if (curPos === S.idx) subJa.textContent = text;
+          }
+        });
+        writeCache(toCache);
+        if (isAiLit && !usedAi) break; // fell back after AI failure
+        focusIdx = undefined;
       }
     } catch (e) { console.warn('[NDS] translate', e); }
     S.translating = false;
@@ -489,9 +1218,8 @@
 
   // ---------- hover dictionary ----------
   let hoverCtx = null;
-  // Words can be looked up both in the subtitle under the video and in the side list.
   subEn.addEventListener('mouseover', e => onWordOver(e, subEn, S.cues[S.idx]));
-  subEn.addEventListener('click', e => { if (e.target.closest('.nds-w') && hoverCtx) askContext(hoverCtx, true); }); // click = ask the AI
+  subEn.addEventListener('click', e => { if (e.target.closest('.nds-w') && hoverCtx) askContext(hoverCtx, true); });
   list.addEventListener('mouseover', e => {
     const row = e.target.closest('.nds-row'); if (!row) return;
     onWordOver(e, row, S.cues[+row.dataset.k]);
@@ -514,16 +1242,11 @@
     const target = phrase ? words.slice(phrase.start, phrase.end).join(' ') : words[i];
     const ctx = hoverCtx = { word, phrase, surface: words[i], target, cue: c };
     showPop(w, ctx);
-    askContext(ctx, false); // a saved answer, or the button that asks (AI calls only on click)
+    askContext(ctx, false);
     const v = video();
-    // pause while looking a word up, in the subtitle and in the side list alike
     if (S.settings.hoverPause && v && !v.paused) { v.pause(); S.hoverPaused = true; }
   }
 
-  // The first sense stays visible; the rest is hidden while the AI explanation is shown
-  // (the dictionary is folded) and comes back with the 辞書をもっと見る button.
-  // mean === null: the dictionary is English–Japanese, so for other languages the word is
-  // translated instead (filled in by showPop, cached per word).
   function entryHtml(head, mean, kind, maxSenses = 5) {
     const [first, ...rest] = mean === null ? ['…'] : mean.split(' / ').slice(0, maxSenses).map(esc);
     return `<div class="nds-e"><div class="nds-eh"><b>${esc(head)}</b>` +
@@ -531,9 +1254,9 @@
       `<button class="nds-star" data-head="${esc(head)}" title="${L('保存', 'Save')}">☆</button></div>` +
       `<div class="nds-em"${mean === null ? ` data-def="${esc(head)}"` : ''}>${first}${rest.length ? `<span class="nds-more"><br>${rest.join('<br>')}</span>` : ''}</div></div>`;
   }
-  const defCache = new Map(); // word -> Promise<translation>, for languages other than Japanese
+  const defCache = new Map();
   const defOf = head => {
-    if (!defCache.has(head)) defCache.set(head, translateBatch([head]).then(o => (o && o[0]) || '').catch(() => ''));
+    if (!defCache.has(head)) defCache.set(head, translateBatchFast([head]).then(o => (o && o[0]) || '').catch(() => ''));
     return defCache.get(head);
   };
   function showPop(anchor, ctx) {
@@ -569,14 +1292,12 @@
     const pw = Math.min(360, window.innerWidth - 16);
     pop.style.width = pw + 'px';
     if (panel.contains(anchor)) {
-      // side list: beside the panel, so the popup doesn't cover the lines around the word
       const top = r.top + r.height / 2 - pop.offsetHeight / 2;
-      pop.style.left = Math.max(8, panel.getBoundingClientRect().left - pop.offsetWidth - 6) + 'px'; // offsetWidth includes padding
+      pop.style.left = Math.max(8, panel.getBoundingClientRect().left - pop.offsetWidth - 6) + 'px';
       pop.style.top = Math.max(8, Math.min(window.innerHeight - pop.offsetHeight - 8, top)) + 'px';
       pop.style.bottom = '';
       return;
     }
-    // subtitle: above the word, overlapping slightly so the mouse can move onto it
     pop.style.left = Math.max(8, Math.min(window.innerWidth - pw - 8, r.left + r.width / 2 - pw / 2)) + 'px';
     pop.style.bottom = (window.innerHeight - r.top - 2) + 'px';
     pop.style.top = '';
@@ -590,8 +1311,13 @@
     if (at >= 0) { S.saved.splice(at, 1); b.textContent = '☆'; b.classList.remove('on'); }
     else {
       const ent = [hoverCtx.phrase, hoverCtx.word].find(x => x && x.head === head);
-      S.saved.unshift({ head, mean: isJa() ? (ent ? ent.mean : '') : (hoverCtx.defs || {})[head] || '', ctx: hoverCtx.ctxMean || '', info: hoverCtx.ctxInfo || null, context: hoverCtx.cue.en.replace(/\n/g, ' '),
-        ja: (hoverCtx.cue.ja || '').replace(/\n/g, ' '), ...around(hoverCtx.cue), movieId: S.movieId, title: S.title || '', time: hoverCtx.cue.start, at: Date.now() });
+      S.saved.unshift({
+        head, mean: isJa() ? (ent ? ent.mean : '') : (hoverCtx.defs || {})[head] || '',
+        ctx: hoverCtx.ctxMean || '', info: hoverCtx.ctxInfo || null,
+        context: hoverCtx.cue.en.replace(/\n/g, ' '), ja: (hoverCtx.cue.ja || '').replace(/\n/g, ' '),
+        ...around(hoverCtx.cue), movieId: S.movieId, site: SITE, url: location.href,
+        title: S.title || '', time: hoverCtx.cue.start, at: Date.now(),
+      });
       b.textContent = '★'; b.classList.add('on');
     }
     saveSaved();
@@ -599,17 +1325,15 @@
 
   function endHover(e) {
     const to = e.relatedTarget;
-    // still on the subtitle, the popup, or another word in the list (its mouseover takes over)
     if (to && (subEn.contains(to) || pop.contains(to) || (list.contains(to) && to.closest('.nds-w')))) return;
     clearTimeout(hideTimer);
-    hideTimer = setTimeout(hidePop, 300); // time to move the mouse across to the popup
+    hideTimer = setTimeout(hidePop, 300);
   }
   let hideTimer = null;
   function hidePop() {
     pop.hidden = true; hoverCtx = null;
     root.querySelectorAll('.nds-hl').forEach(x => x.classList.remove('nds-hl'));
     const v = video();
-    // a word lookup ended; if the cursor is now in the panel, it keeps the video paused
     if (S.hoverPaused && v && v.paused) { if (S.inPanel) S.panelPaused = true; else v.play(); }
     S.hoverPaused = false;
   }
@@ -617,8 +1341,6 @@
   pop.addEventListener('mouseleave', endHover);
   pop.addEventListener('mouseenter', () => clearTimeout(hideTimer));
 
-  // Cursor inside the right panel = reading the list: the video stays paused until it
-  // leaves (moving onto a word popup beside the panel still counts as inside).
   panel.addEventListener('mouseenter', () => {
     S.inPanel = true;
     const v = video();
@@ -635,17 +1357,13 @@
   panel.addEventListener('mouseleave', leavePanel);
   pop.addEventListener('mouseleave', e => { if (S.inPanel) leavePanel(e); });
 
-  // ---------- meaning in context (Chrome's built-in AI, Gemini Nano: free, on-device) ----------
+  // ---------- meaning in context (Claude / Gemini / Chrome built-in AI) ----------
   const lmOpts = () => ({ expectedInputs: [{ type: 'text', languages: ['en'] }],
     expectedOutputs: [{ type: 'text', languages: [...new Set([N.chromeLang(lang()).split('-')[0], 'en'])] }] });
-  // The instruction and the answer's JSON schema (lib.js) follow the learner's language.
   const lmSystem = () => N.lmSystem(lang());
   const lmSchema = () => N.lmSchema(lang());
-  const ctxCache = new Map(); // ctxKey -> Promise<info object (lib.js lmSchema)>, requests in flight / this page
+  const ctxCache = new Map();
 
-  // Answers are kept per episode + line + word: the same word in another line is a different
-  // context and is asked again; looking it up again in the same line (rewatching, reloading)
-  // costs nothing. Newest 3000 kept in chrome.storage.local (no secrets in them).
   const ctxKey = ctx => `${isJa() ? '' : lang() + '|'}${S.movieId}|${ctx.cue.start}|${ctx.target.toLowerCase()}`;
   let ctxStore = {}, ctxSaveTimer = null;
   if (alive()) chrome.storage.local.get('nds_ctx', r => { ctxStore = r.nds_ctx || {}; });
@@ -658,14 +1376,14 @@
       if (alive()) chrome.storage.local.set({ nds_ctx: ctxStore });
     }, 1000);
   }
-  let lmBase = null, lmState = 'unknown'; // unknown | unavailable | downloadable | loading | ready
+  let lmBase = null, lmState = 'unknown';
 
   async function lmInit(fromGesture) {
     if (lmBase || lmState === 'loading') return;
     let av = 'unavailable';
     try { if ('LanguageModel' in self) av = await LanguageModel.availability(lmOpts()); } catch (e) { /* unavailable */ }
     if (av === 'unavailable') { lmState = 'unavailable'; return; }
-    if (av !== 'available' && !fromGesture) { lmState = 'downloadable'; return; } // downloading needs a click
+    if (av !== 'available' && !fromGesture) { lmState = 'downloadable'; return; }
     lmState = 'loading';
     try {
       lmBase = await LanguageModel.create({
@@ -684,18 +1402,16 @@
     }
   }
 
-  // request=false (hover): show a saved answer if there is one, otherwise nothing.
-  // request=true (click on the word): ask the AI.
   async function askContext(ctx, request) {
     const box = $('.nds-ctx', pop); if (!box) return;
     const key = ctxKey(ctx);
     const show = info => {
       ctx.ctxInfo = info; ctx.ctxMean = info.meaning;
-      if (hoverCtx === ctx) { box.innerHTML = infoHtml(info); if (popAnchor) placePop(popAnchor); } // it got taller
+      if (hoverCtx === ctx) { box.innerHTML = infoHtml(info); if (popAnchor) placePop(popAnchor); }
     };
     if (ctxStore[key]) return show(ctxStore[key].info);
-    if (!request && !ctxCache.has(key)) { box.innerHTML = ''; return; } // nothing until the word is clicked
-    if (!S.ai) { // Chrome's built-in model: may still need setting up
+    if (!request && !ctxCache.has(key)) { box.innerHTML = ''; return; }
+    if (!S.ai) {
       if (lmState === 'unknown') await lmInit(false);
       if (hoverCtx !== ctx) return;
       if (lmState === 'unavailable') { box.remove(); return; }
@@ -731,18 +1447,17 @@
   }
 
   async function askNano(prompt) {
-    const s = await lmBase.clone(); // fresh conversation each time so lookups don't pile up
+    const s = await lmBase.clone();
     try { return JSON.parse(await s.prompt(prompt, { responseConstraint: lmSchema() })); } finally { s.destroy(); }
   }
 
-  // Claude / Gemini APIs through background.js (it holds the keys).
   const viaBackground = (type, schema) => prompt => {
     if (!alive()) { orphaned(); return Promise.reject(new Error('extension reloaded')); }
     return new Promise((res, rej) => chrome.runtime.sendMessage(
       { type, system: lmSystem(), prompt, schema: schema() },
       r => (r && r.ok ? res(JSON.parse(r.text)) : rej(new Error(r ? r.error : 'no response')))));
   };
-  const askClaude = viaBackground('claude', lmSchema); // plain JSON Schema
+  const askClaude = viaBackground('claude', lmSchema);
   const askGemini = viaBackground('gemini', () => N.geminiSchema(lmSchema()));
 
   function infoHtml(info) {
@@ -754,7 +1469,6 @@
       row(L('例', 'Example'), info.example ? `${info.exampleTo ? `<span class="nds-to">&lt;${esc(toLabel(info.exampleTo))}&gt;</span> ` : ''}` +
         `${esc(info.example)}<div class="nds-cx">${esc(info.exampleJa || '')}</div>` : '');
   }
-  // "友人◎ 同僚○ 目上△"; answers saved before this had none
   function audienceHtml(info) {
     if (!info.toSuperior) return '';
     const mark = m => `<span class="nds-aud${m === '△' || m === '×' ? ' ng' : ''}">${esc(m)}</span>`;
@@ -766,7 +1480,6 @@
     const [f, c, b] = L(['友人', '同僚', '目上'], ['friend ', 'colleague ', 'boss ']);
     return `${f}${info.toFriend} ${c}${info.toColleague} ${b}${info.toSuperior}`;
   };
-  // the example's audience: Japanese answers say it in Japanese, others use these words
   const toLabel = t => ({ friend: 'to a friend', colleague: 'to a colleague', boss: 'to your boss', anyone: 'to anyone' }[t] || t);
 
   // ---------- saved words ----------
@@ -792,14 +1505,24 @@
       const csv = S.saved.map(s => [q(s.head), q(study(s) +
         s.mean.replace(/ \/ /g, '<br>') + '<br><br>' + s.context + (s.ja ? '<br>' + s.ja : ''))].join(',')).join('\n');
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv' }));
-      a.download = 'netflix-words.csv'; a.click();
+      a.href = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv' }));
+      a.download = 'dual-subs-words.csv'; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     }
   });
 
-  // Back to the scene a word was saved from: seek if it's this episode, otherwise open
-  // that episode and seek once its subtitles are loaded (checkPendingSeek).
+  function targetUrlForSaved(s) {
+    const mid = String(s.movieId || '');
+    if (mid.startsWith('yt:')) {
+      const sec = Math.max(0, Math.floor((s.time || 0) / 1000));
+      return { site: 'youtube', url: `https://www.youtube.com/watch?v=${encodeURIComponent(mid.slice(3))}&t=${sec}s` };
+    }
+    if (mid.startsWith('pv:')) {
+      return { site: 'prime', url: s.url || `https://www.amazon.co.jp/gp/video/detail/${encodeURIComponent(mid.slice(3))}` };
+    }
+    return { site: 'netflix', url: SITE === 'netflix' ? '/watch/' + mid : 'https://www.netflix.com/watch/' + mid };
+  }
+
   function goToSaved(s) {
     if (!s || s.time == null) return;
     if (String(s.movieId) === S.movieId) {
@@ -809,37 +1532,40 @@
       return;
     }
     if (!alive()) return orphaned();
+    const dest = targetUrlForSaved(s);
     chrome.storage.local.set({ nds_pending_seek: { movieId: String(s.movieId), time: s.time, at: Date.now() } })
-      .then(() => { location.href = '/watch/' + s.movieId; });
+      .then(() => {
+        if (dest.site === SITE) location.href = dest.url;
+        else window.open(dest.url, '_blank', 'noopener');
+      });
   }
   function checkPendingSeek(id) {
     if (!alive()) return;
     chrome.storage.local.get('nds_pending_seek', ({ nds_pending_seek: p }) => {
       if (!p || p.movieId !== id || Date.now() - p.at > 5 * 60 * 1000) return;
       chrome.storage.local.remove('nds_pending_seek');
-      setTimeout(() => { // let the player settle first
+      setTimeout(() => {
         const k = S.cues.findIndex(c => c.start === p.time);
         if (k >= 0) seekToCue(k); else seek(Math.max(0, p.time - 300));
       }, 1500);
     });
   }
 
-  // ---------- history: every word you clicked for an AI explanation ----------
-  // A click means "I didn't know this here", so these are kept (newest first, 20000 max)
-  // apart from ☆, to look back on, jump to, or star later.
+  // ---------- history ----------
   const sceneKey = x => `${x.head}|${x.movieId}|${x.time}`;
   function recordHistory(ctx, info) {
     if (!alive() || !info) return;
-    const e = { head: (ctx.phrase || ctx.word || {}).head || ctx.target, ctx: info.meaning, info,
+    const e = {
+      head: (ctx.phrase || ctx.word || {}).head || ctx.target, ctx: info.meaning, info,
       context: ctx.cue.en.replace(/\n/g, ' '), ja: (ctx.cue.ja || '').replace(/\n/g, ' '), ...around(ctx.cue),
-      movieId: S.movieId, title: S.title || '', time: ctx.cue.start, at: Date.now() };
+      movieId: S.movieId, site: SITE, url: location.href, title: S.title || '', time: ctx.cue.start, at: Date.now(),
+    };
     chrome.storage.local.get('nds_history', ({ nds_history: h = [] }) => {
       S.hist = [e, ...h.filter(x => sceneKey(x) !== sceneKey(e))].slice(0, 20000);
       chrome.storage.local.set({ nds_history: S.hist });
       updateDueBadge();
     });
   }
-  // the lines before and after, kept with saved / looked-up words for the listening quiz
   function around(cue) {
     const k = S.cues.indexOf(cue), p = S.cues[k - 1], n = S.cues[k + 1];
     const line = (c, f) => (c ? (c[f] || '').replace(/\n/g, ' ') : '');
@@ -866,25 +1592,22 @@
     if (!st || st.classList.contains('on')) return;
     const x = history[+st.dataset.k];
     const w = isJa() && S.dict && N.lookupWord(S.dict, x.head.split(' ')[0]);
-    S.saved.unshift({ head: x.head, mean: (x.head.includes(' ') ? '' : w && w.mean) || x.ctx || '', ctx: x.ctx, info: x.info,
+    S.saved.unshift({
+      head: x.head, mean: (x.head.includes(' ') ? '' : w && w.mean) || x.ctx || '', ctx: x.ctx, info: x.info,
       context: x.context, ja: x.ja, prevEn: x.prevEn, prevJa: x.prevJa, nextEn: x.nextEn, nextJa: x.nextJa,
-      movieId: x.movieId, title: x.title, time: x.time, at: Date.now() });
+      movieId: x.movieId, site: x.site, url: x.url, title: x.title, time: x.time, at: Date.now(),
+    });
     saveSaved();
     st.textContent = '★'; st.classList.add('on');
   });
 
-  // ---------- review quiz (saved words, optionally everything looked up; no AI calls) ----------
-  // Spaced repetition: a right answer moves the word up a box and pushes its next
-  // review out (now / 1 / 3 / 7 / 21 days); a wrong one sends it back to box 0.
-  // Saved words keep box/due on themselves; looked-up-only words in nds_quiz_srs.
-  // Question kinds: meaning / fill-in-the-blank (4 choices), Japanese → English and
-  // listening (say or recall it yourself, then grade yourself - recall beats recognition).
+  // ---------- review quiz ----------
   const QUIZ_DAYS = [0, 1, 3, 7, 21];
   const wordRe = (head, flags) => new RegExp(`\\b(${head.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})\\b`, flags);
   const meaningOf = s => s.ctx || (s.info && s.info.meaning) || (s.mean || '').split(' / ')[0];
   const shuffle = a => a.map(x => [Math.random(), x]).sort((p, q) => p[0] - q[0]).map(x => x[1]);
-  const plain = t => (t || '').replace(/^-\s*/, '').replace(/ -/g, ' / '); // dialogue dashes read badly here
-  let srs = {}; // sceneKey -> { box, due } for words that are only in the history
+  const plain = t => (t || '').replace(/^-\s*/, '').replace(/ -/g, ' / ');
+  let srs = {};
   const srsOf = x => (x.fromHist ? srs[sceneKey(x)] || {} : x);
   function quizPool() {
     const saved = S.saved.map(x => x);
@@ -907,7 +1630,7 @@
   const cueIndexOf = x => (String(x.movieId) === S.movieId ? S.cues.findIndex(c => c.start === x.time) : -1);
   if (alive()) chrome.storage.local.get(['nds_quiz_srs', 'nds_history'], r => { srs = r.nds_quiz_srs || {}; S.hist = r.nds_history || []; updateDueBadge(); });
 
-  let quiz = null; // { s, kind, choices, answered, all }
+  let quiz = null;
   function nextQuiz(all) {
     S.playUntil = 0; root.classList.remove('nds-listening');
     const everything = quizPool();
@@ -921,7 +1644,6 @@
     }
     const s = pool.slice().sort((a, b) => (srsOf(a).due || 0) - (srsOf(b).due || 0))[Math.floor(Math.random() * Math.min(3, pool.length))];
     const others = shuffle(everything.filter(x => x !== s && x.head !== s.head));
-    // which kinds fit this word: listening needs its scene in this episode, Japanese → English its line's translation
     const kinds = [];
     if (cueIndexOf(s) >= 0) kinds.push('listen', 'listen');
     if (s.ja) kinds.push('ja2en', 'ja2en');
@@ -950,7 +1672,6 @@
   }
   function setPoolSelect() { const sel = $('.nds-qpool', quizBox); if (sel) sel.value = S.settings.quizPool === 'all' ? 'all' : 'saved'; }
 
-  // listening: the line before, the word's line and the line after, subtitles hidden
   function playScene(x) {
     const k = cueIndexOf(x); if (k < 0) return;
     const from = Math.max(0, k - 1), to = Math.min(S.cues.length - 1, k + 1);
@@ -967,7 +1688,7 @@
     if (correct !== null) grade(s, correct);
     const info = s.info;
     const hl = t => esc(plain(t)).replace(wordRe(s.head, 'i'), '<b>$1</b>');
-    if (!s.prevEn && !s.nextEn) { // saved before the surrounding lines were kept: take them from this episode
+    if (!s.prevEn && !s.nextEn) {
       const k = cueIndexOf(s), line = (c, f) => (c ? (c[f] || '').replace(/\n/g, ' ') : '');
       if (k >= 0) Object.assign(s, { prevEn: line(S.cues[k - 1], 'en'), prevJa: line(S.cues[k - 1], 'ja'), nextEn: line(S.cues[k + 1], 'en'), nextJa: line(S.cues[k + 1], 'ja') });
     }
@@ -999,13 +1720,13 @@
     if (t.closest('.nds-qall')) return nextQuiz(true);
     if (!quiz) return;
     if (t.closest('.nds-qnext')) return nextQuiz(quiz.all);
-    if (t.closest('.nds-qplay')) { // replay keeps the answer visible if it's shown
+    if (t.closest('.nds-qplay')) {
       const shown = quiz.answered; playScene(quiz.s); if (shown) root.classList.remove('nds-listening'); return;
     }
     if (t.closest('.nds-qgo')) return goToSaved(quiz.s);
     if (t.closest('.nds-qshow')) return answerQuiz(null);
     const self = t.closest('.nds-qself');
-    if (self) { grade(quiz.s, self.dataset.ok === '1'); return nextQuiz(quiz.all); } // grade yourself
+    if (self) { grade(quiz.s, self.dataset.ok === '1'); return nextQuiz(quiz.all); }
     const c = t.closest('.nds-qc');
     if (c && !quiz.answered) {
       const ok = quiz.choices[+c.dataset.i] === quiz.s;
@@ -1023,17 +1744,20 @@
     if (!watchId() || e.ctrlKey || e.metaKey || e.altKey) return;
     const tag = (e.target && e.target.tagName) || '';
     if (/INPUT|TEXTAREA|SELECT/.test(tag) || (e.target && e.target.isContentEditable)) return;
-    // by physical key (e.code), so it works with Japanese input on: line moves are the
-    // 、。・ keys (Comma / Period / Slash on a JIS keyboard)
-    const key = { Comma: 'prev', Period: 'again', Slash: 'next', KeyQ: 'q', KeyP: 'p', KeyJ: 'j', KeyR: 'r' }[e.code];
+    const key = {
+      Comma: 'prev', Period: 'again', Slash: 'next',
+      KeyQ: 'q', KeyP: 'p', KeyJ: 'j', KeyR: 'r',
+      BracketLeft: 'offMinus', BracketRight: 'offPlus',
+    }[e.code];
     if (!key) return;
     e.preventDefault(); e.stopImmediatePropagation();
     if (key === 'p') return togglePanel();
-    // check your understanding: show this line's Japanese (also under the video) until the next line
     if (key === 'j') return root.classList.toggle('nds-reveal');
     if (key === 'q') { S.settings.autoPause = !S.settings.autoPause; saveSettings(); applySettings(); flash(S.settings.autoPause ? L('自動一時停止 ON', 'Pause after each line: ON') : L('自動一時停止 OFF', 'Pause after each line: OFF')); return; }
+    if (key === 'offMinus') return adjustOffset(-100);
+    if (key === 'offPlus') return adjustOffset(100);
     if (!S.cues.length) return;
-    const t = nowMs(), cur = S.idx >= 0 ? S.idx : Math.max(0, currentIndex(t)); // the line shown
+    const t = nowMs(), cur = S.idx >= 0 ? S.idx : Math.max(0, currentIndex(t));
     const v = video();
     if (key === 'r') { setRepeat(S.repeat >= 0 ? -1 : cur); if (v && v.paused) v.play(); return; }
     let target = cur;
@@ -1043,14 +1767,11 @@
     if (v && v.paused) v.play();
   }, true);
 
-  // Jump to a line. Netflix may land a little before its start, which would make the
-  // previous line current for a moment (the list jumps up and back), so hold this line
-  // as current until playback reaches it (at most 1.5 s).
   function seekToCue(k) {
     const c = S.cues[k]; if (!c) return;
     S.pausedAt = -1;
     S.hold = { idx: k, until: Date.now() + 1500 };
-    if (S.repeat >= 0) S.repeat = k; // looping follows the line you go to
+    if (S.repeat >= 0) S.repeat = k;
     seek(c.start);
   }
   function setRepeat(k) {
@@ -1065,8 +1786,10 @@
   }
 
   chrome.storage.local.get(['nds_settings', 'nds_saved', 'nds_ai'], r => {
-    Object.assign(S.settings, r.nds_settings || {});
-    if (!(r.nds_settings && r.nds_settings.lang)) S.settings.lang = N.guessLang(navigator.language); // first start
+    const saved = r.nds_settings || {};
+    Object.assign(S.settings, saved);
+    if (!saved.lang) S.settings.lang = N.guessLang(navigator.language);
+    if (!saved.jaMode) S.settings.jaMode = saved.jaOfficial ? 'official' : 'literal';
     S.saved = r.nds_saved || [];
     refreshSavedWords();
     setAi(r.nds_ai);

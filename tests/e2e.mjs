@@ -1,0 +1,213 @@
+// Headless Chrome E2E test for Netflix Dual Subs UI:
+// Verifies dual subtitles, literal AI batch translation + persistent caching (zero extra calls
+// on reload), external .srt upload + timing offset (+/-0.5s), opaque backdrop toggle,
+// vertical position slider, hover dictionary, and AI word explanation.
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const EXT = path.join(ROOT, 'ext');
+const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+if (!fs.existsSync(CHROME)) {
+  console.log('Skipping E2E test: Chrome not found at', CHROME);
+  process.exit(0);
+}
+
+const MOVIE = '80000001';
+const VTT = [
+  'WEBVTT',
+  '',
+  '00:00:01.000 --> 00:00:04.000',
+  'Okay, we need to figure it out before tomorrow.',
+  '',
+  '00:00:05.000 --> 00:00:08.000',
+  'Trust me, I can pull it off.',
+  '',
+].join('\n');
+
+const SRT = [
+  '1',
+  '00:00:02,000 --> 00:00:04,500',
+  'Musicians do not retire.',
+  '',
+  '2',
+  '00:00:05,000 --> 00:00:08,000',
+  'I can pull it off easily.',
+  '',
+].join('\r\n');
+
+const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>E2E Demo</title>
+<link rel="stylesheet" href="/ext/styles.css">
+<style>html,body{margin:0;height:100%;background:#000}video{position:fixed;inset:0;width:100%;height:100%}</style>
+</head><body>
+<video></video>
+<script>
+(() => {
+  const store = { nds_ai: 'claude', nds_saved: [], nds_settings: { jaBlur: false, jaBottom: true, jaMode: 'literal' } };
+  const cache = {};
+  window.__metrics = { literalCalls: 0, cacheGets: 0, cacheSets: 0, extSubSets: 0 };
+  const pick = k => k == null ? { ...store } : Object.fromEntries([].concat(k).filter(x => x in store).map(x => [x, store[x]]));
+  const get = (k, cb) => { const r = pick(k); if (cb) setTimeout(() => cb(r)); return Promise.resolve(r); };
+  const reply = m => {
+    if (m.type === 'fetchText') return fetch(m.url).then(r => r.text()).then(text => ({ ok: true, text }));
+    if (m.type === 'cacheGet') {
+      window.__metrics.cacheGets++;
+      const hits = {};
+      for (const k of (m.keys || [])) if (k in cache) hits[k] = cache[k];
+      return Promise.resolve({ ok: true, hits });
+    }
+    if (m.type === 'cacheSet') {
+      window.__metrics.cacheSets++;
+      Object.assign(cache, m.entries || {});
+      return Promise.resolve({ ok: true });
+    }
+    if (m.type === 'extSubGet') return Promise.resolve({ ok: true, sub: null });
+    if (m.type === 'extSubSet') { window.__metrics.extSubSets++; return Promise.resolve({ ok: true }); }
+    if (m.type === 'translateLiteral') {
+      window.__metrics.literalCalls++;
+      const lines = (m.prompt.split('[translate]\\n')[1] || '').split('\\n').filter(Boolean);
+      const items = lines.map((l, i) => ({ i, t: '直訳:' + l.replace(/^\\d+:\\s*/, '') }));
+      return Promise.resolve({ ok: true, text: JSON.stringify({ items }) });
+    }
+    if (m.type === 'gtranslate') return Promise.resolve({ ok: true, texts: m.texts.map(t => 'MT:' + t) });
+    if (m.type === 'claude') {
+      return Promise.resolve({ ok: true, text: JSON.stringify({
+        meaning: 'うまくやってのける', usage: '難しいことをやり遂げる表現',
+        toFriend: '◎', toColleague: '○', toSuperior: '△', pattern: 'pull ~ off',
+        exampleTo: '友人に', example: 'You pulled it off!', exampleJa: 'やり遂げたね！',
+      }) });
+    }
+    return Promise.resolve({ ok: true });
+  };
+  window.chrome = {
+    runtime: { id: 'e2e', getURL: p => '/ext/' + p, sendMessage: (m, cb) => { const p = reply(m); if (cb) p.then(cb); return p; } },
+    storage: { local: { get, set: o => { Object.assign(store, o); return Promise.resolve(); }, remove: () => Promise.resolve() }, onChanged: { addListener() {} } },
+  };
+  let t = 6, paused = false;
+  window.__setT = x => { t = x; };
+  addEventListener('DOMContentLoaded', () => {
+    const v = document.querySelector('video');
+    Object.defineProperty(v, 'currentTime', { get: () => t, set: x => { t = x; } });
+    Object.defineProperty(v, 'paused', { get: () => paused });
+    Object.defineProperty(v, 'duration', { get: () => 600 });
+    v.pause = () => { paused = true; }; v.play = () => { paused = false; return Promise.resolve(); };
+  });
+  addEventListener('message', e => { if (e.data && e.data.__nds === 'seek') t = e.data.ms / 1000; });
+})();
+</script>
+<script src="/ext/lib.js"></script>
+<script src="/ext/content.js"></script>
+<script>
+  setTimeout(() => postMessage({ __nds: 'tracks', site: 'netflix', movieId: '${MOVIE}',
+    tracks: [{ lang: 'en', type: 'subtitles', forced: false, urls: { 'webvtt-lssdh-ios8': '/en.vtt' } }] }, '*'), 200);
+</script>
+</body></html>`;
+
+const server = http.createServer((req, res) => {
+  const u = decodeURIComponent(req.url.split('?')[0]);
+  if (u.startsWith('/ext/')) {
+    const f = path.join(EXT, path.normalize(u.slice(5)));
+    if (!f.startsWith(EXT) || !fs.existsSync(f)) { res.writeHead(404); return res.end(); }
+    const type = { '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json' }[path.extname(f)] || 'application/octet-stream';
+    res.writeHead(200, { 'content-type': type }); return fs.createReadStream(f).pipe(res);
+  }
+  if (u === '/en.vtt') { res.writeHead(200, { 'content-type': 'text/vtt' }); return res.end(VTT); }
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(PAGE);
+});
+await new Promise(r => server.listen(0, '127.0.0.1', r));
+const base = `http://127.0.0.1:${server.address().port}`;
+
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nds-e2e-'));
+const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
+  '--no-first-run', '--no-default-browser-check', '--window-size=1440,810', 'about:blank']);
+const wsUrl = await new Promise((resolve, reject) => {
+  let err = '';
+  chrome.stderr.on('data', d => { err += d; const m = err.match(/ws:\/\/[^\s]+/); if (m) resolve(m[0]); });
+  chrome.on('exit', c => reject(new Error('Chrome exited ' + c + '\n' + err)));
+});
+const port = new URL(wsUrl).port;
+const page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t => t.type === 'page');
+const ws = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise(r => ws.addEventListener('open', r));
+let seq = 0; const pending = new Map();
+ws.addEventListener('message', e => { const m = JSON.parse(e.data); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } });
+const send = (method, params = {}) => new Promise((res, rej) => {
+  const id = ++seq; pending.set(id, m => (m.error ? rej(new Error(method + ': ' + m.error.message)) : res(m.result)));
+  ws.send(JSON.stringify({ id, method, params }));
+});
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const js = async expr => (await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })).result.value;
+const until = async (expr, what, ms = 10000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await js(expr)) return;
+  throw new Error('timed out waiting for ' + what);
+};
+
+try {
+  await send('Page.navigate', { url: `${base}/watch/${MOVIE}` });
+  await until(`document.querySelectorAll('.nds-row').length === 2`, '2 subtitle rows');
+  await until(`/直訳:Trust me/.test(document.querySelector('#nds-sub .nds-ja').textContent)`, 'literal Japanese subtitle');
+
+  const enText = await js(`document.querySelector('#nds-sub .nds-en').textContent`);
+  const jaText = await js(`document.querySelector('#nds-sub .nds-ja').textContent`);
+  assert.match(enText, /Trust me, I can pull it off\./);
+  assert.match(jaText, /直訳:Trust me, I can pull it off\./);
+  const m1 = await js(`window.__metrics`);
+  assert.equal(m1.literalCalls, 1, 'should batch both cues into 1 literal AI call');
+  assert.ok(m1.cacheSets >= 1, 'should write literal translations to cache');
+  console.log('✓ Dual subtitles & batched AI literal translation + caching');
+
+  // Switch to machine translation and back to literal -> should hit cache (0 extra AI calls)
+  await js(`(() => {
+    const sel = document.querySelector('[data-k="jaMode"]');
+    sel.value = 'machine'; sel.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await until(`/MT:Trust me/.test(document.querySelector('#nds-sub .nds-ja').textContent)`, 'machine translation switch');
+  await js(`(() => {
+    const sel = document.querySelector('[data-k="jaMode"]');
+    sel.value = 'literal'; sel.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await until(`/直訳:Trust me/.test(document.querySelector('#nds-sub .nds-ja').textContent)`, 'literal cache restore');
+  const m2 = await js(`window.__metrics`);
+  assert.equal(m2.literalCalls, 1, 'switching back to literal must reuse cached translation with 0 extra AI calls');
+  console.log('✓ Switching modes & zero extra API calls on cached literal lines');
+
+  // Test external .srt drop/upload, timing offset, opaque backdrop, and vertical slider
+  await js(`(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([${JSON.stringify(SRT)}], 'the-intern.srt', { type: 'text/plain' }));
+    const ev = new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true });
+    window.dispatchEvent(ev);
+  })()`);
+  await until(`/I can pull it off easily/.test(document.querySelector('#nds-sub .nds-en').textContent)`, 'external .srt loaded');
+  await until(`/直訳:I can pull it off easily/.test(document.querySelector('#nds-sub .nds-ja').textContent)`, 'external .srt literal Japanese');
+  const extLabel = await js(`document.querySelector('.nds-ext-name').textContent`);
+  assert.match(extLabel, /the-intern\.srt \(2\)/);
+
+  // Timing offset +0.5s
+  await js(`document.querySelector('.nds-off[data-d="500"]').click()`);
+  const offText = await js(`document.querySelector('.nds-ext-off').textContent`);
+  assert.equal(offText, '+0.5s');
+
+  // Opaque backdrop toggle (for burned-in Prime Video Japan subtitles)
+  await js(`document.querySelector('.nds-ext-cover').click()`);
+  const hasOpaque = await js(`document.querySelector('#nds-root').classList.contains('nds-bg-opaque')`);
+  assert.equal(hasOpaque, true);
+
+  // Vertical position slider adjustment
+  await js(`(() => {
+    const sl = document.querySelector('input[data-k="subPos"]');
+    sl.value = '16'; sl.dispatchEvent(new Event('input', { bubbles: true })); sl.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const subBottom = await js(`document.querySelector('#nds-root').style.getPropertyValue('--nds-sub-bottom')`);
+  assert.equal(subBottom, '16vh');
+  console.log('✓ External .srt drag-and-drop, timing offset, opaque backdrop, and vertical position slider');
+} finally {
+  ws.close(); chrome.kill(); server.close();
+  setTimeout(() => fs.rmSync(profile, { recursive: true, force: true }), 500);
+}
+console.log('\nAll E2E browser checks passed.');

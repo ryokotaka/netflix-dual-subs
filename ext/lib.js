@@ -1,17 +1,64 @@
-// Pure helpers: subtitle parsing, lemmatizing, dictionary/idiom lookup.
-// Shared by content.js (browser) and test.js (node).
+// Pure helpers: subtitle parsing, platform detection, literal translation batching/caching,
+// lemmatizing, dictionary/idiom lookup. Shared by content.js, background.js (browser) and test.js (node).
 (function (root) {
   'use strict';
 
+  // ---------- platform detection ----------
+  function detectSite(urlStr) {
+    let u;
+    try { u = new URL(String(urlStr || '')); } catch (e) { return 'unknown'; }
+    const h = u.hostname.toLowerCase();
+    if (h === 'netflix.com' || h.endsWith('.netflix.com')) return 'netflix';
+    if (h === 'youtube.com' || h.endsWith('.youtube.com') || h === 'youtu.be') return 'youtube';
+    if (h === 'primevideo.com' || h.endsWith('.primevideo.com') ||
+        h === 'amazon.co.jp' || h.endsWith('.amazon.co.jp') ||
+        h === 'amazon.com' || h.endsWith('.amazon.com')) return 'prime';
+    // local stand-in demo page used by tools/screenshots.mjs
+    if ((h === '127.0.0.1' || h === 'localhost') && /\/watch\/\d+/.test(u.pathname)) return 'netflix';
+    return 'unknown';
+  }
+
+  function extractYoutubeId(urlStr) {
+    let u;
+    try { u = new URL(String(urlStr || '')); } catch (e) { return null; }
+    if (u.pathname === '/watch') return u.searchParams.get('v') || null;
+    const m = u.pathname.match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{6,})/);
+    if (m) return m[1];
+    if (u.hostname.toLowerCase() === 'youtu.be') {
+      const p = u.pathname.replace(/^\/+/, '').split('/')[0];
+      return p || null;
+    }
+    return null;
+  }
+
+  function extractPrimeId(urlStr) {
+    let u;
+    try { u = new URL(String(urlStr || '')); } catch (e) { return null; }
+    const patterns = [
+      /\/gp\/video\/detail\/([A-Za-z0-9._-]{8,})/i,
+      /\/detail\/([A-Za-z0-9._-]{8,})/i,
+      /\/dp\/([A-Z0-9]{8,})/i,
+      /\/gp\/product\/([A-Z0-9]{8,})/i,
+    ];
+    for (const re of patterns) {
+      const m = u.pathname.match(re);
+      if (m) return m[1];
+    }
+    return u.searchParams.get('gti') || u.searchParams.get('asin') || u.searchParams.get('titleId') || null;
+  }
+
   // ---------- subtitle parsing ----------
   function decodeEntities(s) {
-    return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    return String(s || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
       .replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, ' ')
-      .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n))
+      .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n))
       .replace(/&amp;/g, '&');
   }
   function cleanText(s) {
-    return decodeEntities(s.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ''))
+    const noRuby = String(s || '').replace(/<(?:[\w-]+:)?span\b[^>]*\btts:ruby\s*=\s*["']text["'][^>]*>[\s\S]*?<\/(?:[\w-]+:)?span>/gi, '');
+    const noAss = noRuby.replace(/\{\\[^}]*\}/g, '');
+    return decodeEntities(noAss.replace(/<(?:[\w-]+:)?br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ''))
       .split('\n').map(l => l.trim()).filter(Boolean).join('\n');
   }
 
@@ -32,7 +79,7 @@
     return lines.join('\n');
   }
 
-  function parseClock(t, tickRate) {
+  function parseClock(t, tickRate = 10000000, frameRate = 24) {
     t = String(t).trim();
     let m;
     if ((m = t.match(/^([\d.]+)t$/))) return (+m[1] / tickRate) * 1000;
@@ -40,15 +87,57 @@
       const mult = { ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2]];
       return +m[1] * mult;
     }
-    const p = t.replace(',', '.').split(':').map(Number);
+    const parts = t.replace(',', '.').split(':');
+    // SMPTE timecode HH:MM:SS:FF (used by Amazon Prime Video TTML2/DFXP)
+    if (parts.length === 4) {
+      const [h, min, sec, f] = parts.map(Number);
+      const fps = frameRate || 24;
+      return ((h * 60 + min) * 60 + sec + (f / fps)) * 1000;
+    }
+    const p = parts.map(Number);
     if (p.length === 3) return ((p[0] * 60 + p[1]) * 60 + p[2]) * 1000;
     if (p.length === 2) return (p[0] * 60 + p[1]) * 1000;
     return +t * 1000;
   }
 
+  function mergeSameTimeCues(cues) {
+    const sorted = cues.slice().sort((x, y) => x.start - y.start || x.end - y.end);
+    const out = [];
+    for (const c of sorted) {
+      const prev = out[out.length - 1];
+      if (prev && Math.abs(prev.start - c.start) < 20 && Math.abs(prev.end - c.end) < 20) {
+        if (!prev.text.split('\n').includes(c.text)) prev.text += '\n' + c.text;
+      } else {
+        out.push({ start: c.start, end: c.end, text: c.text });
+      }
+    }
+    return out;
+  }
+
   function parseVTT(text) {
     const cues = [];
-    const blocks = text.replace(/\r/g, '').split(/\n\n+/);
+    const blocks = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split(/\n\n+/);
+    for (const b of blocks) {
+      const trimmed = b.trim();
+      if (!trimmed || /^(?:WEBVTT|NOTE|STYLE|REGION)\b/.test(trimmed)) continue;
+      const lines = b.split('\n');
+      const i = lines.findIndex(l => l.includes('-->'));
+      if (i < 0) continue;
+      const [a, z] = lines[i].split('-->');
+      const raw = lines.slice(i + 1).join('\n').replace(/<\d{2}:\d{2}(?::\d{2})?\.\d{3}>/g, '');
+      const txt = cleanText(raw);
+      if (!txt) continue;
+      const start = parseClock(a, 1);
+      const end = parseClock(z.trim().split(/\s+/)[0], 1);
+      if (Number.isNaN(start) || Number.isNaN(end)) continue;
+      cues.push({ start, end, text: txt });
+    }
+    return cues;
+  }
+
+  function parseSRT(text) {
+    const cues = [];
+    const blocks = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split(/\n\n+/);
     for (const b of blocks) {
       const lines = b.split('\n');
       const i = lines.findIndex(l => l.includes('-->'));
@@ -56,33 +145,143 @@
       const [a, z] = lines[i].split('-->');
       const txt = cleanText(lines.slice(i + 1).join('\n'));
       if (!txt) continue;
-      cues.push({ start: parseClock(a, 1), end: parseClock(z.trim().split(/\s+/)[0], 1), text: txt });
-    }
-    return cues;
-  }
-
-  function parseTTML(xml) {
-    const tr = xml.match(/ttp:tickRate\s*=\s*"(\d+)"/);
-    const tickRate = tr ? +tr[1] : 10000000;
-    const cues = [];
-    const re = /<p\b([^>]*)>([\s\S]*?)<\/p>/g;
-    let m;
-    while ((m = re.exec(xml))) {
-      const b = m[1].match(/\bbegin\s*=\s*"([^"]+)"/);
-      const e = m[1].match(/\bend\s*=\s*"([^"]+)"/);
-      if (!b || !e) continue;
-      const txt = cleanText(m[2]);
-      if (!txt) continue;
-      cues.push({ start: parseClock(b[1], tickRate), end: parseClock(e[1], tickRate), text: txt });
+      const start = parseClock(a, 1);
+      const end = parseClock(z.trim().split(/\s+/)[0], 1);
+      if (Number.isNaN(start) || Number.isNaN(end)) continue;
+      cues.push({ start, end: Math.max(start + 100, end), text: txt });
     }
     return cues.sort((x, y) => x.start - y.start);
   }
 
+  function parseTTML(xml) {
+    const src = String(xml || '');
+    const tr = src.match(/ttp:tickRate\s*=\s*["'](\d+)["']/);
+    const tickRate = tr ? +tr[1] : 10000000;
+    const fr = src.match(/ttp:frameRate\s*=\s*["']([\d.]+)["']/);
+    const fm = src.match(/ttp:frameRateMultiplier\s*=\s*["'](\d+)\s+(\d+)["']/);
+    let frameRate = fr ? +fr[1] : 24;
+    if (fm && +fm[2]) frameRate = frameRate * (+fm[1] / +fm[2]);
+    const cues = [];
+    const re = /<(?:[\w-]+:)?p\b([^>]*)>([\s\S]*?)<\/(?:[\w-]+:)?p>/gi;
+    let m;
+    while ((m = re.exec(src))) {
+      const b = m[1].match(/\bbegin\s*=\s*["']([^"']+)["']/);
+      const e = m[1].match(/\bend\s*=\s*["']([^"']+)["']/);
+      const d = m[1].match(/\bdur\s*=\s*["']([^"']+)["']/);
+      if (!b || (!e && !d)) continue;
+      const txt = cleanText(m[2]);
+      if (!txt) continue;
+      const start = parseClock(b[1], tickRate, frameRate);
+      const end = e ? parseClock(e[1], tickRate, frameRate) : start + parseClock(d[1], tickRate, frameRate);
+      if (Number.isNaN(start) || Number.isNaN(end)) continue;
+      cues.push({ start, end: Math.max(start + 100, end), text: txt });
+    }
+    return mergeSameTimeCues(cues);
+  }
+
+  function parseYouTubeJson3(input) {
+    let data = input;
+    if (typeof input === 'string') {
+      try { data = JSON.parse(input); } catch (e) { return []; }
+    }
+    if (!data || !Array.isArray(data.events)) return [];
+    const raw = [];
+    for (const ev of data.events) {
+      if (!Array.isArray(ev.segs) || typeof ev.tStartMs !== 'number') continue;
+      const joined = ev.segs.map(s => (s && typeof s.utf8 === 'string' ? s.utf8 : '')).join('');
+      const txt = cleanText(joined);
+      if (!txt) continue;
+      const start = Math.max(0, ev.tStartMs);
+      const dur = typeof ev.dDurationMs === 'number' && ev.dDurationMs > 0 ? ev.dDurationMs : 2500;
+      raw.push({ start, end: start + dur, text: txt });
+    }
+    const merged = mergeSameTimeCues(raw);
+    // YouTube auto-generated captions (ASR) overlap heavily so multiple lines roll on screen;
+    // clamp each cue's end to the next cue's start so cues stay sequential and readable.
+    for (let i = 0; i < merged.length - 1; i++) {
+      if (merged[i].end > merged[i + 1].start && merged[i + 1].start > merged[i].start) {
+        merged[i].end = merged[i + 1].start;
+      }
+    }
+    return merged;
+  }
+
+  function parseYouTubeXml(xml) {
+    const src = String(xml || '');
+    const cues = [];
+    // Modern srv3 XML: <timedtext format="3"><body><p t="1000" d="3200"><s>...</s></p></body></timedtext>
+    if (/<timedtext\b/i.test(src) || /<p\b[^>]*\bt\s*=\s*["']\d+["']/i.test(src)) {
+      const re = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
+      let m;
+      while ((m = re.exec(src))) {
+        const tm = m[1].match(/\bt\s*=\s*["'](\d+)["']/);
+        if (!tm) continue;
+        const dm = m[1].match(/\bd\s*=\s*["'](\d+)["']/);
+        const txt = cleanText(decodeEntities(m[2]));
+        if (!txt) continue;
+        const start = +tm[1];
+        const dur = dm ? +dm[1] : 2500;
+        cues.push({ start, end: start + Math.max(100, dur), text: txt });
+      }
+    } else {
+      // Legacy XML: <transcript><text start="1.2" dur="3.4">...</text></transcript>
+      const re = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
+      let m;
+      while ((m = re.exec(src))) {
+        const sm = m[1].match(/\bstart\s*=\s*["']([\d.]+)["']/);
+        if (!sm) continue;
+        const dm = m[1].match(/\bdur\s*=\s*["']([\d.]+)["']/);
+        // YouTube legacy XML frequently double-encodes entities (&amp;#39;)
+        const txt = cleanText(decodeEntities(m[2]));
+        if (!txt) continue;
+        const start = Math.round(+sm[1] * 1000);
+        const dur = dm ? Math.round(+dm[1] * 1000) : 2500;
+        cues.push({ start, end: start + Math.max(100, dur), text: txt });
+      }
+    }
+    const merged = mergeSameTimeCues(cues);
+    for (let i = 0; i < merged.length - 1; i++) {
+      if (merged[i].end > merged[i + 1].start && merged[i + 1].start > merged[i].start) {
+        merged[i].end = merged[i + 1].start;
+      }
+    }
+    return merged;
+  }
+
   function parseSubtitles(text) {
-    const head = text.slice(0, 200);
-    if (/^﻿?WEBVTT/.test(head)) return parseVTT(text);
-    if (head.includes('<')) return parseTTML(text);
-    return parseVTT(text);
+    const src = String(text || '');
+    const head = src.slice(0, 400).trimStart();
+    if (head.startsWith('{') && /"events"\s*:/.test(src.slice(0, 2000))) return parseYouTubeJson3(src);
+    if (/^\uFEFF?WEBVTT/.test(head)) return parseVTT(src);
+    if (/<(?:transcript|timedtext)\b/i.test(head) || /<text\b[^>]*\bstart\s*=/.test(head)) return parseYouTubeXml(src);
+    if (/<(?:[\w-]+:)?tt\b/i.test(head) || /<(?:[\w-]+:)?p\b[^>]*\bbegin\s*=/.test(head)) return parseTTML(src);
+    if (/^\uFEFF?\d+\s*\r?\n\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->/.test(head)) return parseSRT(src);
+    if (head.includes('<') && /<(?:[\w-]+:)?p\b/i.test(src)) return parseTTML(src);
+    if (src.includes('-->')) return parseSRT(src);
+    return parseVTT(src);
+  }
+
+  function applyOffset(cues, offsetMs) {
+    const delta = Number(offsetMs) || 0;
+    return cues.map(c => {
+      const baseStart = typeof c.rawStart === 'number' ? c.rawStart : c.start;
+      const baseEnd = typeof c.rawEnd === 'number' ? c.rawEnd : c.end;
+      const start = Math.max(0, Math.round(baseStart + delta));
+      const end = Math.max(start + 100, Math.round(baseEnd + delta));
+      return { ...c, rawStart: baseStart, rawEnd: baseEnd, start, end };
+    });
+  }
+
+  // Decode uploaded .srt/.vtt bytes: UTF-16 BOM, UTF-8 (strict), else Windows-1252.
+  function decodeSubtitleBuffer(bytes) {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (u8.length >= 2 && u8[0] === 0xFF && u8[1] === 0xFE) return new TextDecoder('utf-16le').decode(u8.subarray(2));
+    if (u8.length >= 2 && u8[0] === 0xFE && u8[1] === 0xFF) return new TextDecoder('utf-16be').decode(u8.subarray(2));
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(u8).replace(/^\uFEFF/, '');
+    } catch (e) {
+      return new TextDecoder('windows-1252').decode(u8);
+    }
   }
 
   // Pick, for each target cue, the source cues that overlap it most in time.
@@ -97,6 +296,148 @@
       }
       return hits.join('\n');
     });
+  }
+
+  // ---------- literal translation batching, prompts & caching ----------
+  function fnv1a(str) {
+    let h = 0x811c9dc5;
+    const s = String(str || '');
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16).padStart(8, '0');
+  }
+
+  function translationCacheKey(videoId, lang, mode, text, prevText) {
+    const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+    const sig = fnv1a(norm(prevText) + '\u0000' + norm(text));
+    return `${videoId || 'global'}|${langCode(lang)}|${mode || 'literal'}|${sig}`;
+  }
+
+  // Selects the next batch of untranslated cues, prioritizing cues starting at startIdx.
+  // When lookahead is set (e.g. for paid AI calls), only translates within [startIdx, startIdx + lookahead).
+  function planTranslationBatch(cues, startIdx, opts = {}) {
+    const {
+      field = 'jaLit',
+      maxItems = 20,
+      maxChars = 1500,
+      lookahead = Infinity,
+    } = opts;
+    if (!Array.isArray(cues) || !cues.length) return [];
+    const from = Math.max(0, Math.min(cues.length - 1, startIdx || 0));
+    const limit = Number.isFinite(lookahead) ? Math.min(cues.length, from + lookahead) : cues.length;
+    let k = -1;
+    for (let j = from; j < limit; j++) {
+      if (!cues[j][field]) { k = j; break; }
+    }
+    if (k < 0 && !Number.isFinite(lookahead)) {
+      for (let j = 0; j < from; j++) {
+        if (!cues[j][field]) { k = j; break; }
+      }
+    }
+    if (k < 0) return [];
+    const indices = [];
+    for (let j = k, chars = 0; j < limit && indices.length < maxItems; j++) {
+      if (cues[j][field]) break;
+      const len = (cues[j].en || '').length;
+      if (indices.length && chars + len > maxChars) break;
+      chars += len;
+      indices.push(j);
+    }
+    return indices;
+  }
+
+  function literalSchema() {
+    return {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              i: { type: 'integer' },
+              t: { type: 'string' },
+            },
+            required: ['i', 't'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['items'],
+      additionalProperties: false,
+    };
+  }
+
+  function geminiLiteralSchema() {
+    return {
+      type: 'OBJECT',
+      properties: {
+        items: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              i: { type: 'INTEGER' },
+              t: { type: 'STRING' },
+            },
+            required: ['i', 't'],
+            propertyOrdering: ['i', 't'],
+          },
+        },
+      },
+      required: ['items'],
+      propertyOrdering: ['items'],
+    };
+  }
+
+  function literalSystem(l) {
+    const code = langCode(l);
+    if (code === 'ja') {
+      return 'あなたは英語学習者向けの字幕翻訳者です。与えられた番号付きの英語字幕を、英語の語順・表現・ニュアンスがそのまま対応づけて分かる「直訳の日本語」に訳してください。' +
+        'ルール: ' +
+        '1) 映画字幕のような過度な意訳・省略はしない（英語の言い回し・言い淀み・句動詞・比喩の意味を省かず残す）。' +
+        '2) 不自然な機械語は避け、英語の構造が見える簡潔で分かりやすい日本語にする。' +
+        '3) 各番号 i に対して必ず1つの訳 t を返す。複数行の会話（- で始まる行）は改行と - を保つ。' +
+        '4) [context] 行は文脈理解の参考用なので出力に含めない。';
+    }
+    const name = LANGS[code][1];
+    return `You are a subtitle translator for English learners. Translate each numbered English subtitle line into concise, faithful literal ${name} so the learner can map the English phrasing, idioms, and structure directly. ` +
+      'Rules: ' +
+      '1) Do not paraphrase heavily or omit nuances, hedges, phrasal verbs, or metaphors like theatrical subtitles do. ' +
+      `2) Keep the ${name} clear and readable while staying close to the English wording. ` +
+      '3) Return exactly one translation t for each numbered item i, preserving speaker dashes and line breaks. ' +
+      '4) [context] lines are for continuity only; do not include them in the output.';
+  }
+
+  function literalPrompt(l, lines, contextLines = []) {
+    const parts = [];
+    if (contextLines.length) {
+      parts.push('[context]');
+      for (const c of contextLines) if (c) parts.push(c.replace(/\n/g, ' / '));
+      parts.push('');
+    }
+    parts.push('[translate]');
+    lines.forEach((line, idx) => {
+      parts.push(`${idx}: ${line.replace(/\n/g, ' \\n ')}`);
+    });
+    return parts.join('\n');
+  }
+
+  function parseLiteralResponse(text, expectedCount) {
+    let raw = String(text || '').trim();
+    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced) raw = fenced[1].trim();
+    const parsed = JSON.parse(raw);
+    const items = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.items) ? parsed.items : null);
+    if (!items) throw new Error('invalid literal translation payload');
+    const out = new Array(expectedCount).fill('');
+    for (const item of items) {
+      if (!item || typeof item.i !== 'number' || item.i < 0 || item.i >= expectedCount) continue;
+      out[item.i] = String(item.t || '').replace(/\s*(?:\\n|\r?\n)\s*/g, '\n').trim();
+    }
+    return out;
   }
 
   // ---------- tokenizing & lemmatizing ----------
@@ -278,8 +619,15 @@
     return (prev ? `${p}: ${prev}\n` : '') + `${c}: ${line}\n` + (next ? `${n}: ${next}\n` : '') + `${t}: ${target}`;
   }
 
-  const api = { parseVTT, parseTTML, parseSubtitles, alignCues, tokenize, lemmas, lookupWord, lookupPhrase, cleanText, stripSdh,
-    LANGS, langCode, chromeLang, netflixLang, guessLang, lmSchema, geminiSchema, lmSystem, contextPrompt, EXAMPLE_TO_EN };
+  const api = {
+    detectSite, extractYoutubeId, extractPrimeId,
+    parseClock, parseVTT, parseSRT, parseTTML, parseYouTubeJson3, parseYouTubeXml, parseSubtitles,
+    applyOffset, decodeSubtitleBuffer, alignCues,
+    fnv1a, translationCacheKey, planTranslationBatch,
+    literalSchema, geminiLiteralSchema, literalSystem, literalPrompt, parseLiteralResponse,
+    tokenize, lemmas, lookupWord, lookupPhrase, cleanText, stripSdh,
+    LANGS, langCode, chromeLang, netflixLang, guessLang, lmSchema, geminiSchema, lmSystem, contextPrompt, EXAMPLE_TO_EN,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.NDS = api;
 })(typeof self !== 'undefined' ? self : this);

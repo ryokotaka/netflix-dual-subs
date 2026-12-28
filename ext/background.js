@@ -1,5 +1,6 @@
 // Fetches subtitle files for the content script (avoids CORS problems on the CDN),
-// and translates text with Google Translate's free web endpoint.
+// translates text (AI literal batches + Google Translate fallback), caches translations
+// and external subtitles in IndexedDB, and manages daily backups.
 importScripts('keystore.js');
 
 // Older versions kept the API keys in chrome.storage.local, which content scripts can
@@ -11,6 +12,136 @@ importScripts('keystore.js');
   if ('nds_claude_key' in old || 'nds_gemini_key' in old) await chrome.storage.local.remove(['nds_claude_key', 'nds_gemini_key']);
   await keystore.updateFlag();
 })().catch(e => console.warn('[NDS] key migration', e));
+
+// ---------- IndexedDB cache (shared across Netflix / YouTube / Prime Video) ----------
+// Keeps literal translations (zero extra requests on rewinds/replays/reloads) and
+// uploaded external subtitles per video without bloating chrome.storage.local or backups.
+const cacheDb = (() => {
+  const MAX_TRANSLATIONS = 50000;
+  const MAX_EXTSUBS = 100;
+  const open = new Promise((resolve, reject) => {
+    const req = indexedDB.open('nds-cache', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('translations')) db.createObjectStore('translations');
+      if (!db.objectStoreNames.contains('extsubs')) db.createObjectStore('extsubs');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+
+  async function getMany(keys) {
+    if (!Array.isArray(keys) || !keys.length) return {};
+    const db = await open;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('translations', 'readonly');
+      const store = tx.objectStore('translations');
+      const hits = {};
+      for (const k of keys) {
+        const req = store.get(k);
+        req.onsuccess = () => { if (req.result && typeof req.result.t === 'string') hits[k] = req.result.t; };
+      }
+      tx.oncomplete = () => resolve(hits);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  let writeCount = 0;
+  async function setMany(entries) {
+    const pairs = Object.entries(entries || {}).filter(([, v]) => typeof v === 'string' && v.trim());
+    if (!pairs.length) return;
+    const db = await open;
+    const now = Date.now();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('translations', 'readwrite');
+      const store = tx.objectStore('translations');
+      for (const [k, t] of pairs) store.put({ t, at: now }, k);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    if (++writeCount % 25 === 0) pruneStore('translations', MAX_TRANSLATIONS).catch(() => {});
+  }
+
+  async function clearTranslations() {
+    const db = await open;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('translations', 'readwrite');
+      tx.objectStore('translations').clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function countTranslations() {
+    const db = await open;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('translations', 'readonly');
+      const req = tx.objectStore('translations').count();
+      tx.oncomplete = () => resolve(req.result || 0);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function getExtSub(movieId) {
+    if (!movieId) return null;
+    const db = await open;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('extsubs', 'readonly');
+      const req = tx.objectStore('extsubs').get(String(movieId));
+      tx.oncomplete = () => resolve(req.result || null);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function setExtSub(movieId, payload) {
+    if (!movieId) return;
+    const db = await open;
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('extsubs', 'readwrite');
+      const store = tx.objectStore('extsubs');
+      if (!payload || !payload.text) store.delete(String(movieId));
+      else store.put({ name: payload.name || '', text: payload.text, offsetMs: Number(payload.offsetMs) || 0, at: Date.now() }, String(movieId));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    pruneStore('extsubs', MAX_EXTSUBS).catch(() => {});
+  }
+
+  async function pruneStore(name, maxEntries) {
+    const db = await open;
+    const total = await new Promise((resolve, reject) => {
+      const tx = db.transaction(name, 'readonly');
+      const req = tx.objectStore(name).count();
+      tx.oncomplete = () => resolve(req.result || 0);
+      tx.onerror = () => reject(tx.error);
+    });
+    if (total <= maxEntries) return;
+    const drop = Math.max(1, Math.floor(total - maxEntries * 0.9));
+    const items = await new Promise((resolve, reject) => {
+      const out = [];
+      const tx = db.transaction(name, 'readonly');
+      const req = tx.objectStore(name).openCursor();
+      req.onsuccess = () => {
+        const cur = req.result;
+        if (!cur) return;
+        out.push([cur.key, (cur.value && cur.value.at) || 0]);
+        cur.continue();
+      };
+      tx.oncomplete = () => resolve(out);
+      tx.onerror = () => reject(tx.error);
+    });
+    items.sort((a, b) => a[1] - b[1]);
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(name, 'readwrite');
+      const store = tx.objectStore(name);
+      for (const [k] of items.slice(0, drop)) store.delete(k);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  return { getMany, setMany, clearTranslations, countTranslations, getExtSub, setExtSub };
+})();
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.type === 'fetchText') {
@@ -36,6 +167,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch(e => sendResponse({ ok: false, error: String(e) }));
     return true;
   }
+  if (msg && msg.type === 'translateLiteral') {
+    translateLiteral(msg)
+      .then(text => sendResponse({ ok: true, text }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
   if (msg && msg.type === 'geminiBench') {
     geminiBench(msg)
       .then(results => sendResponse({ ok: true, results }))
@@ -56,10 +193,46 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch(e => sendResponse({ ok: false, error: String(e) }));
     return true;
   }
+  if (msg && msg.type === 'cacheGet') {
+    cacheDb.getMany(msg.keys)
+      .then(hits => sendResponse({ ok: true, hits }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg && msg.type === 'cacheSet') {
+    cacheDb.setMany(msg.entries)
+      .then(() => sendResponse({ ok: true }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg && msg.type === 'cacheStats') {
+    cacheDb.countTranslations()
+      .then(count => sendResponse({ ok: true, count }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg && msg.type === 'cacheClear') {
+    cacheDb.clearTranslations()
+      .then(() => sendResponse({ ok: true }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg && msg.type === 'extSubGet') {
+    cacheDb.getExtSub(msg.movieId)
+      .then(sub => sendResponse({ ok: true, sub }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg && msg.type === 'extSubSet') {
+    cacheDb.setExtSub(msg.movieId, msg.payload)
+      .then(() => sendResponse({ ok: true }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
 });
 
 // Unofficial endpoint (the one browser translators use): no key, no billing, but it
-// can rate-limit (HTTP 429) or go away. The caller falls back to Chrome's translator.
+// can rate-limit (HTTP 429) or go away. The caller falls back to YouTube tlang / Chrome's translator.
 async function gtranslate(text, tl = 'ja') {
   const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=${encodeURIComponent(tl)}&dt=t&q=` + encodeURIComponent(text);
   const r = await fetch(url, { credentials: 'omit' });
@@ -68,10 +241,19 @@ async function gtranslate(text, tl = 'ja') {
   return d[0].map(s => s[0] || '').join('');
 }
 
+// Batched literal subtitle translation using whichever AI key is configured (Claude or Gemini).
+async function translateLiteral({ provider, system, prompt, schema, geminiSchema, count }) {
+  const useClaude = provider === 'claude' || (!provider && !!(await keystore.get('claude')));
+  if (useClaude) {
+    return claude({ system, prompt, schema, maxTokens: 2048, usageTarget: `[literal] ${count || 0} lines` });
+  }
+  return gemini({ system, prompt, schema: geminiSchema || schema });
+}
+
 // Claude API (key from the Claude Console, saved in the settings). Prepaid credits with
 // auto-reload off, so it can't cost more than was bought. Raw HTTP because this
 // extension has no build step to bundle the SDK.
-async function claude({ system, prompt, schema }) {
+async function claude({ system, prompt, schema, maxTokens = 1024, usageTarget }) {
   const key = await keystore.get('claude');
   if (!key) throw new Error('no Claude API key');
   const r = await fetch('https://api.anthropic.com/v1/messages', {
@@ -84,7 +266,7 @@ async function claude({ system, prompt, schema }) {
     },
     body: JSON.stringify({
       model: 'claude-haiku-5-5',
-      max_tokens: 1024,
+      max_tokens: maxTokens,
       thinking: { type: 'disabled' }, // a short lookup: answer right away (allowed at effort high or below)
       output_config: { effort: 'low', format: { type: 'json_schema', schema } },
       system,
@@ -93,7 +275,7 @@ async function claude({ system, prompt, schema }) {
   });
   if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + (await r.text()).slice(0, 800));
   const d = await r.json();
-  if (d.usage) recordUsage(d.usage, (prompt.match(/(?:対象|Target): (.*)$/m) || [])[1] || '');
+  if (d.usage) recordUsage(d.usage, usageTarget || (prompt.match(/(?:対象|Target): (.*)$/m) || [])[1] || '');
   if (d.stop_reason === 'refusal') throw new Error('refusal');
   return d.content.filter(b => b.type === 'text').map(b => b.text).join('');
 }

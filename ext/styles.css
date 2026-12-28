@@ -1,5 +1,10 @@
 :root { --nds-panel-w: 280px; } /* side panel width (also used by the subtitle and the opt-in video shrink) */
-html.nds-hide-nf .player-timedtext { opacity: 0 !important; }
+/* Hide native platform captions when our dual subtitles are active */
+html.nds-hide-nf .player-timedtext,
+html.nds-hide-nf .ytp-caption-window-container,
+html.nds-hide-nf .atvwebplayersdk-captions-overlay,
+html.nds-hide-nf .atvwebplayersdk-captions-text,
+html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none !important; }
 
 #nds-root {
   /* soft sage-green theme: a dark green-grey base (it sits over video), a muted mint accent,
@@ -22,12 +27,32 @@ html.nds-hide-nf .player-timedtext { opacity: 0 !important; }
 /* ---- bottom dual subtitles ---- */
 #nds-sub {
   position: fixed; left: 0; right: 0; bottom: var(--nds-sub-bottom, 9vh); z-index: 2147483000;
-  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  display: flex; flex-direction: column; align-items: center;
   pointer-events: none; text-align: center; padding: 0 4vw;
-  transition: opacity .3s, right .2s;
+  transition: opacity .25s, right .2s;
 }
 #nds-root.nds-panel-on #nds-sub { right: var(--nds-panel-w); }
 #nds-root.nds-gap #nds-sub { opacity: 0; }
+.nds-sub-box {
+  display: inline-flex; flex-direction: column; align-items: center; gap: 6px;
+  max-width: 100%; border-radius: 8px; transition: background .15s, padding .15s;
+}
+#nds-root.nds-bg-semi .nds-sub-box {
+  background: rgba(10, 14, 12, 0.78);
+  padding: 8px 18px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.55);
+}
+/* Opaque solid black backdrop: cleanly covers burned-in theatrical Japanese subtitles on Prime Video JP */
+#nds-root.nds-bg-opaque .nds-sub-box {
+  background: #000000;
+  padding: 10px 28px;
+  min-width: min(74vw, 760px);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.85);
+}
+#nds-root.nds-bg-semi .nds-sub-box:has(.nds-en:empty),
+#nds-root.nds-bg-opaque .nds-sub-box:has(.nds-en:empty) {
+  background: transparent; box-shadow: none; padding: 0; min-width: 0;
+}
 .nds-en {
   font-size: calc(clamp(18px, 2.4vw, 38px) * var(--nds-sub-scale, 1)); font-weight: 600; line-height: 1.35;
   text-shadow: 0 0 4px #000, 0 2px 6px #000;
@@ -73,30 +98,65 @@ html.nds-hide-nf .player-timedtext { opacity: 0 !important; }
 
 /* ---- side panel ---- */
 #nds-panel {
-  /* stop above Netflix's control bar so next-episode / subtitles / fullscreen stay clickable */
+  /* stop above the player's control bar so next-episode / subtitles / fullscreen stay clickable */
   position: fixed; top: 0; right: 0; bottom: 100px; width: var(--nds-panel-w); z-index: 2147483001;
   background: var(--nds-bg); border-left: 1px solid var(--nds-line); border-bottom-left-radius: 10px;
   display: none; flex-direction: column; font-size: 13px;
 }
+#nds-root.nds-yt-inline #nds-panel { top: 56px; bottom: 16px; }
+#nds-root.nds-yt-inline #nds-open { top: 66px; }
+#nds-root.nds-prime #nds-panel { bottom: 112px; }
 #nds-root.nds-panel-on #nds-panel { display: flex; }
 #nds-open {
   position: fixed; top: 14px; right: 14px; z-index: 2147483001; width: 36px; height: 36px;
   border-radius: 50%; border: 0; background: var(--nds-accent); color: var(--nds-accent-ink) !important; font-weight: 700; opacity: .9;
 }
 #nds-root.nds-panel-on #nds-open { display: none; }
-.nds-head { display: flex; align-items: center; gap: 4px; padding: 8px; border-bottom: 1px solid var(--nds-line); }
-.nds-head button { white-space: nowrap; background: none; border: 0; padding: 6px 7px; border-radius: 6px; color: var(--nds-dim) !important; }
+.nds-head { display: flex; align-items: center; gap: 2px; padding: 8px 6px; border-bottom: 1px solid var(--nds-line); }
+.nds-head button { white-space: nowrap; background: none; border: 0; padding: 6px 6px; border-radius: 6px; color: var(--nds-dim) !important; }
 .nds-head button.on { color: var(--nds-text) !important; box-shadow: inset 0 -2px 0 var(--nds-accent); }
 .nds-head button:hover { background: rgba(255,255,255,.06); }
 .nds-sp { flex: 1; }
-.nds-gear, .nds-close { flex: none; }
-/* English tab names are longer: tighter tabs so ⚙ and ✕ stay inside the panel */
+.nds-extbtn, .nds-gear, .nds-close { flex: none; }
+/* English tab names are longer: tighter tabs so icons stay inside the panel */
 #nds-root:lang(en) .nds-head { gap: 0; padding: 8px 4px; }
-#nds-root:lang(en) .nds-head button { padding: 6px 5px; font-size: 13px; }
-.nds-settings { padding: 10px 14px; border-bottom: 1px solid var(--nds-line); display: grid; gap: 6px; }
+#nds-root:lang(en) .nds-head button { padding: 6px 4px; font-size: 12px; }
+.nds-settings { padding: 10px 14px; border-bottom: 1px solid var(--nds-line); display: grid; gap: 6px; max-height: 55vh; overflow-y: auto; }
 .nds-settings[hidden] { display: none; }
-.nds-settings label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+.nds-settings label { display: flex; gap: 8px; align-items: center; cursor: pointer; flex-wrap: wrap; }
+.nds-pos-row { display: flex; align-items: center; gap: 6px; width: 100%; }
+.nds-pos-row input[type="range"] { flex: 1; accent-color: var(--nds-accent); }
+.nds-pos-val { min-width: 34px; text-align: right; color: var(--nds-dim); font-variant-numeric: tabular-nums; font-size: 12px; }
 .nds-keys { font-size: 12px; color: var(--nds-dim); margin-top: 4px; }
+
+/* ---- external subtitle loader & timing offset bar ---- */
+.nds-ext {
+  padding: 8px 10px; border-bottom: 1px solid var(--nds-line);
+  background: rgba(147, 209, 182, 0.05); display: flex; flex-direction: column; gap: 6px; font-size: 12px;
+}
+.nds-ext[hidden] { display: none; }
+.nds-ext-drop {
+  border: 1px dashed rgba(147, 209, 182, 0.45); border-radius: 8px; padding: 8px;
+  text-align: center; color: var(--nds-dim); cursor: pointer; transition: border-color .15s, background .15s;
+}
+.nds-ext-drop:hover, .nds-ext-drop.over { border-color: var(--nds-accent); background: var(--nds-accent-soft); color: var(--nds-text); }
+.nds-ext-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.nds-ext-btn {
+  padding: 3px 7px; border-radius: 6px; border: 1px solid var(--nds-line); background: rgba(255,255,255,.05);
+  color: var(--nds-text) !important; font-size: 11px;
+}
+.nds-ext-btn:hover { border-color: var(--nds-accent); }
+.nds-ext-btn.on { background: var(--nds-accent); color: var(--nds-accent-ink) !important; border-color: var(--nds-accent); font-weight: 600; }
+.nds-ext-file { display: flex; align-items: center; gap: 6px; color: var(--nds-accent); font-size: 11px; }
+.nds-ext-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nds-ext-off { min-width: 44px; text-align: center; font-variant-numeric: tabular-nums; color: var(--nds-hl) !important; }
+#nds-drop-overlay {
+  position: fixed; inset: 0; z-index: 2147483005; display: none; place-items: center;
+  background: rgba(10, 18, 14, 0.78); border: 3px dashed var(--nds-accent);
+  color: var(--nds-text); font-size: 20px; font-weight: 600; pointer-events: none;
+}
+#nds-root.nds-dragging #nds-drop-overlay { display: grid; }
+
 .nds-status { padding: 8px 14px; font-size: 12px; color: var(--nds-hl); border-bottom: 1px solid var(--nds-line); }
 .nds-status[hidden] { display: none; }
 .nds-status button, .nds-csv { color: var(--nds-accent-ink) !important; background: var(--nds-accent); border: 0; border-radius: 6px; padding: 3px 8px; margin-left: 6px; font-size: 12px; }
@@ -123,7 +183,7 @@ html.nds-hide-nf .player-timedtext { opacity: 0 !important; }
 #nds-root.nds-reveal .nds-ja { display: block; }
 /* words you saved before */
 .nds-w.nds-sv { text-decoration: underline 2px var(--nds-accent); text-underline-offset: 4px; }
-#nds-root .nds-settings select { background: var(--nds-field); color: var(--nds-text); border: 1px solid var(--nds-line); border-radius: 6px; margin-left: 6px; }
+#nds-root .nds-settings select { background: var(--nds-field); color: var(--nds-text); border: 1px solid var(--nds-line); border-radius: 6px; margin-left: 4px; max-width: 100%; }
 /* saved list: back to the scene */
 .nds-go { margin-top: 4px; padding: 1px 8px; border-radius: 6px; border: 1px solid var(--nds-line); background: none; font-size: 12px; color: var(--nds-dim) !important; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nds-go:hover { color: var(--nds-text) !important; border-color: var(--nds-accent); }

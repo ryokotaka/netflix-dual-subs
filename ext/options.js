@@ -1,5 +1,5 @@
-// Settings page: the AI API keys are entered here (typing into a field on Netflix's
-// page doesn't work reliably, the player swallows the keys) and kept in keystore.js.
+// Settings page: the AI API keys are entered here (typing into a field on video
+// pages doesn't work reliably, players swallow the keys) and kept in keystore.js.
 // The page is Japanese for Japanese learners and English for everyone else, like the panel.
 const N = self.NDS;
 const $ = id => document.getElementById(id);
@@ -16,7 +16,7 @@ const ready = chrome.storage.local.get('nds_settings').then(({ nds_settings: s }
   document.documentElement.lang = 'en';
   document.querySelectorAll('[data-en]').forEach(e => { e.innerHTML = e.dataset.en; });
   document.querySelectorAll('[data-en-placeholder]').forEach(e => { e.placeholder = e.dataset.enPlaceholder; });
-  document.title = 'Netflix Dual Subs settings';
+  document.title = 'Dual Subs settings';
 });
 
 (async () => {
@@ -72,6 +72,20 @@ $('ctest').onclick = async () => {
   cstatus(L(`OK：使えます（claude-haiku-5-5、${sec}秒）`, `OK: it works (claude-haiku-5-5, ${sec} s)`) + extra, true);
 };
 
+// ---------- Translation cache ----------
+async function refreshCacheStats() {
+  try {
+    const r = await chrome.runtime.sendMessage({ type: 'cacheStats' });
+    const n = r && r.ok ? r.count : 0;
+    $('cstats').textContent = L(`キャッシュ済みの字幕訳：${n.toLocaleString()}件（ローカル保存）`, `Cached subtitle translations: ${n.toLocaleString()} (stored locally)`);
+  } catch (e) { /* ignore */ }
+}
+ready.then(refreshCacheStats);
+$('ccacheclear').onclick = async () => {
+  await chrome.runtime.sendMessage({ type: 'cacheClear' });
+  refreshCacheStats();
+};
+
 // ---------- Gemini ----------
 async function save() {
   const key = $('key').value.trim();
@@ -118,7 +132,7 @@ function showUsage(s) {
       `<b>${usd(s.cost)}</b>（約${(s.cost * YEN_PER_USD).toFixed(2)}円）・1回平均 ${usd(s.cost / s.count)}`
     : `Since ${since}: <b>${s.count} lookups</b>, ${s.input.toLocaleString()} input / ${s.output.toLocaleString()} output tokens, ` +
       `<b>${usd(s.cost)}</b>, ${usd(s.cost / s.count)} each on average`;
-  $('recent').innerHTML = `<tr><th>${L('日時', 'When')}</th><th>${L('単語', 'Word')}</th><th class="n">${L('入力', 'In')}</th><th class="n">${L('出力', 'Out')}</th><th class="n">${L('金額', 'Cost')}</th></tr>` +
+  $('recent').innerHTML = `<tr><th>${L('日時', 'When')}</th><th>${L('対象', 'Target')}</th><th class="n">${L('入力', 'In')}</th><th class="n">${L('出力', 'Out')}</th><th class="n">${L('金額', 'Cost')}</th></tr>` +
     s.recent.map(r => `<tr><td>${new Date(r.at).toLocaleString(loc, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</td>` +
       `<td>${esc(r.target || L('（テスト）', '(test)'))}</td><td class="n">${r.input}</td><td class="n">${r.output}</td><td class="n">${usd(r.cost)}</td></tr>`).join('');
 }
