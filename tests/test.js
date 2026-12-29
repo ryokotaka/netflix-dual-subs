@@ -282,7 +282,8 @@ test('manifest.json is valid MV3 with required hosts, scripts, resources, and pi
     new vm.Script(src, { filename: file });
   }
 
-  // Verify zero-key subtitle search/download host_permissions are present
+  // Verify zero-key subtitle search/download host_permissions and scripting permission are present
+  assert.ok(manifest.permissions.includes('scripting'), 'permissions missing scripting for auto-reattach on reload');
   for (const h of [
     'https://v3.sg.media-imdb.com/*',
     'https://opensubtitles-v3.strem.io/*',
@@ -563,6 +564,104 @@ test('background.js gemini() automatically retries once after HTTP 404 retired m
   assert.equal(res.text, '{"meaning":"収束する"}');
   assert.equal(store.nds_gemini_model, 'models/gemini-3.1-flash-lite');
   assert.equal(calls.length, 3, 'should hit retired model -> list models -> retry fresh model');
+});
+
+test('isReloadedError, inject.js idempotency, and background.js onInstalled auto-reattach', async () => {
+  const vm = require('node:vm');
+  assert.equal(N.isReloadedError(new Error('extension reloaded')), true);
+  assert.equal(N.isReloadedError(new Error('Extension context invalidated.')), true);
+  assert.equal(N.isReloadedError(new Error('Could not establish connection. Receiving end does not exist.')), true);
+  assert.equal(N.isReloadedError(new Error('HTTP 429 rate limit')), false);
+
+  // 1) inject.js idempotency on YouTube: running twice must not double-wrap fetch/XHR and must rescan
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'ext', 'inject.js'), 'utf8');
+  const posted = [];
+  let rescanCalled = 0;
+  function FakeXHR() {}
+  FakeXHR.prototype.open = function () {};
+  FakeXHR.prototype.send = function () {};
+  const win = {
+    location: { hostname: 'www.youtube.com', origin: 'https://www.youtube.com', href: 'https://www.youtube.com/watch?v=abc123def45', pathname: '/watch' },
+    fetch: async () => ({ ok: true, clone: () => ({ text: async () => '' }), text: async () => '' }),
+    XMLHttpRequest: FakeXHR,
+    addEventListener: () => {},
+    postMessage: m => posted.push(m),
+    ytInitialPlayerResponse: {
+      videoDetails: { videoId: 'abc123def45', title: 'Test Video' },
+      captions: { playerCaptionsTracklistRenderer: { captionTracks: [{ languageCode: 'en', baseUrl: 'https://www.youtube.com/api/timedtext?v=abc123def45&lang=en' }] } },
+    },
+  };
+  win.window = win;
+  const ctx = {
+    window: win,
+    location: win.location,
+    URL,
+    document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
+    XMLHttpRequest: FakeXHR,
+    performance: { getEntriesByType: () => [] },
+    setInterval: () => 1,
+    setTimeout: () => 1,
+    console: { log: () => {}, warn: () => {} },
+  };
+  vm.runInNewContext(injectSrc, ctx);
+  const fetchAfterFirst = win.fetch;
+  const openAfterFirst = FakeXHR.prototype.open;
+  const origRescan = win.__ndsRescan;
+  assert.equal(typeof origRescan, 'function');
+  win.__ndsRescan = () => { rescanCalled++; origRescan(); };
+  vm.runInNewContext(injectSrc, ctx);
+  assert.equal(win.fetch, fetchAfterFirst, 'fetch must not be double-wrapped on re-injection');
+  assert.equal(FakeXHR.prototype.open, openAfterFirst, 'XHR.open must not be double-wrapped on re-injection');
+  assert.equal(rescanCalled, 1, 'second injection must call __ndsRescan()');
+  assert.ok(posted.some(m => m.__nds === 'tracks' && m.movieId === 'yt:abc123def45'), 'rescan must emit tracks');
+
+  // 2) background.js onInstalled reattaches open tabs cleanly and ignores discarded/restricted tabs silently
+  const bgSrc = fs.readFileSync(path.join(__dirname, '..', 'ext', 'background.js'), 'utf8');
+  let installedFn = null;
+  const cssCalls = [], scriptCalls = [], warns = [];
+  const bgSandbox = {
+    self: { NDS: N },
+    console: { log: () => {}, warn: (...a) => warns.push(a), error: (...a) => warns.push(a) },
+    URL, TextEncoder, TextDecoder, btoa: s => Buffer.from(s, 'binary').toString('base64'),
+    setTimeout, clearTimeout, importScripts: () => {},
+    keystore: { get: async () => '', set: async () => {}, updateFlag: async () => {} },
+    indexedDB: { open: () => ({}) },
+    chrome: {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onInstalled: { addListener: fn => { installedFn = fn; } },
+        openOptionsPage: () => {},
+        getURL: p => p,
+      },
+      storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+      alarms: { get: async () => ({}), create: () => {}, onAlarm: { addListener: () => {} } },
+      downloads: { setUiOptions: async () => {}, download: async () => 1, erase: async () => {}, onChanged: { addListener: () => {}, removeListener: () => {} } },
+      tabs: {
+        query: async () => [
+          { id: 10, discarded: false },
+          { id: 11, discarded: true },
+          { id: 12, discarded: false },
+        ],
+      },
+      scripting: {
+        insertCSS: async opts => {
+          if (opts.target.tabId === 12) throw new Error('Cannot access restricted tab');
+          cssCalls.push(opts);
+        },
+        executeScript: async opts => { scriptCalls.push(opts); },
+      },
+    },
+    fetch: async () => { throw new Error('offline'); },
+  };
+  vm.runInNewContext(bgSrc, bgSandbox);
+  await installedFn({ reason: 'update' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(cssCalls.length, 1);
+  assert.equal(cssCalls[0].target.tabId, 10);
+  assert.equal(scriptCalls.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(scriptCalls[0])), { target: { tabId: 10 }, files: ['inject.js'], world: 'MAIN' });
+  assert.deepEqual(JSON.parse(JSON.stringify(scriptCalls[1])), { target: { tabId: 10 }, files: ['lib.js', 'content.js'], world: 'ISOLATED' });
+  assert.equal(warns.length, 0, 'reattach must never emit console.warn/error');
 });
 
 (async () => {

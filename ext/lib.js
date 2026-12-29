@@ -849,10 +849,15 @@
     return out;
   }
 
+  function isReloadedError(err) {
+    const msg = String((err && err.message) || err || '');
+    return /extension reloaded|Extension context invalidated|Receiving end does not exist/i.test(msg);
+  }
+
   function formatContextError(err, aiName = 'AI', isJa = true) {
     const msg = String((err && err.message) || err || '');
     const ai = aiName || 'AI';
-    if (/extension reloaded|Extension context invalidated|Receiving end does not exist/i.test(msg)) {
+    if (isReloadedError(err)) {
       return {
         text: isJa
           ? '（拡張機能が更新されました。このタブを再読み込み ⌘R してください）'
@@ -1135,7 +1140,7 @@
     isGzipBytes, isZipBytes, extractSubtitleFromZip, extractSubtitleFromBytes, stripSubtitleAds,
     parseTitleQuery, pickImdbSuggestion, normalizeStremioSubtitles, normalizeOpenSubtitlesRest, rankSubtitleCandidates,
     fnv1a, translationCacheKey, planTranslationBatch,
-    literalSchema, geminiLiteralSchema, literalSystem, literalPrompt, parseJsonLoose, parseLiteralResponse, formatContextError,
+    literalSchema, geminiLiteralSchema, literalSystem, literalPrompt, parseJsonLoose, parseLiteralResponse, isReloadedError, formatContextError,
     SHORTCUT_MAP, resolveShortcut,
     tokenize, lemmas, lookupWord, lookupPhrase, cleanText, stripSdh,
     LANGS, langCode, chromeLang, netflixLang, guessLang, lmSchema, geminiSchema, lmSystem, contextPrompt, EXAMPLE_TO_EN,

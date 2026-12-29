@@ -6,6 +6,14 @@
 (function () {
   'use strict';
 
+  // Idempotent guard: when the extension reloads and re-injects into an already-open tab,
+  // do not double-wrap fetch/XHR or duplicate intervals — just re-emit tracks/subtitles.
+  if (window.__ndsInjectInstalled) {
+    try { if (typeof window.__ndsRescan === 'function') window.__ndsRescan(); } catch (e) { /* ignore */ }
+    return;
+  }
+  window.__ndsInjectInstalled = true;
+
   const host = location.hostname.toLowerCase();
   const isNetflix = host === 'netflix.com' || host.endsWith('.netflix.com');
   const isYouTube = host === 'youtube.com' || host.endsWith('.youtube.com');
@@ -89,7 +97,7 @@
     }
 
     let sent = { id: '', n: 0, tries: 0 };
-    setInterval(() => {
+    function scanNetflixTracks() {
       const m = location.pathname.match(/\/watch\/(\d+)/);
       if (!m) return;
       if (!document.querySelector('video')) return;
@@ -112,7 +120,9 @@
         console.log('[NDS] tracks', m[1], tracks.filter(t => /^(en|ja)/i.test(t.lang)).map(t => `${t.lang}/${t.type}${t.forced ? '/forced' : ''}`).join(' '));
         window.postMessage({ __nds: 'tracks', site: 'netflix', movieId: m[1], tracks }, '*');
       } catch (e) { /* player not ready yet */ }
-    }, 1000);
+    }
+    setInterval(scanNetflixTracks, 1000);
+    window.__ndsRescan = () => { sent = { id: '', n: 0, tries: 0 }; scanNetflixTracks(); };
 
     function nfPlayer() {
       try {
@@ -123,7 +133,9 @@
     }
 
     window.addEventListener('message', ev => {
-      if (ev.source !== window || !ev.data || ev.data.__nds !== 'seek') return;
+      if (ev.source !== window || !ev.data) return;
+      if (ev.data.__nds === 'rescan') { window.__ndsRescan(); return; }
+      if (ev.data.__nds !== 'seek') return;
       const p = nfPlayer();
       if (p) p.seek(Math.max(0, Math.round(ev.data.ms)));
     });
@@ -303,6 +315,14 @@
     window.addEventListener('yt-page-data-updated', () => setTimeout(() => scanYtTracks(false), 300));
     window.addEventListener('popstate', () => { ytSent = { id: '', sig: '', tries: 0 }; setTimeout(() => scanYtTracks(true), 250); });
     setInterval(() => scanYtTracks(false), 1000);
+    window.__ndsRescan = () => {
+      ytSent = { id: '', sig: '', tries: 0 };
+      scanYtTracks(true);
+      const vid = ytVideoId() || '';
+      for (const msg of recentTimedtext) {
+        if (!vid || msg.videoId === vid) window.postMessage(msg, '*');
+      }
+    };
 
     // Gently ask YouTube's player to load an English caption track when direct timedtext
     // fetch returns empty (so YouTube fetches timedtext with its own POToken and our
@@ -362,6 +382,7 @@
 
     window.addEventListener('message', async ev => {
       if (ev.source !== window || !ev.data) return;
+      if (ev.data.__nds === 'rescan') { window.__ndsRescan(); return; }
       if (ev.data.__nds === 'yt_trigger_captions') {
         const pref = (ev.data.lang || 'en').toLowerCase();
         const vid = ytVideoId() || '';
@@ -401,6 +422,8 @@
 
     const PLAYBACK_RE = /Get(?:Vod)?PlaybackResources/i;
     const SUB_URL_RE = /\.(?:ttml2?|dfxp|vtt)(?:\?|$)|\/subtitles?\//i;
+    let lastPrimeTracksMsg = null;
+    const recentPrimeBodies = [];
 
     function extractPrimeTracks(data) {
       if (!data || typeof data !== 'object') return;
@@ -426,13 +449,14 @@
       const title = catalog.title || '';
       if (tracks.length || asin) {
         console.log('[NDS] prime playback resources', asin || '(unknown)', tracks.map(t => `${t.lang}/${t.type}`).join(' ') || '(no tracks)');
-        window.postMessage({
+        lastPrimeTracksMsg = {
           __nds: 'tracks',
           site: 'prime',
           movieId: asin ? 'pv:' + asin : '',
           title,
           tracks,
-        }, '*');
+        };
+        window.postMessage(lastPrimeTracksMsg, '*');
       }
     }
 
@@ -440,7 +464,10 @@
       if (!text || text.length < 20) return;
       const head = text.slice(0, 300);
       if (!/WEBVTT|<(?:\w+:)?tt\b|<(?:\w+:)?p\b/i.test(head)) return;
-      window.postMessage({ __nds: 'prime_sub_body', url, text }, '*');
+      const msg = { __nds: 'prime_sub_body', url, text };
+      recentPrimeBodies.push(msg);
+      if (recentPrimeBodies.length > 6) recentPrimeBodies.shift();
+      window.postMessage(msg, '*');
     }
 
     const origFetch = window.fetch;
@@ -481,15 +508,25 @@
       return origSend.apply(this, args);
     };
 
+    function emitPrimePerf() {
+      try {
+        const urls = performance.getEntriesByType('resource')
+          .map(e => e.name)
+          .filter(u => SUB_URL_RE.test(u));
+        if (urls.length) window.postMessage({ __nds: 'prime_resource_urls', urls }, '*');
+      } catch (e) { /* ignore */ }
+    }
+    window.__ndsRescan = () => {
+      if (lastPrimeTracksMsg) window.postMessage(lastPrimeTracksMsg, '*');
+      for (const msg of recentPrimeBodies) window.postMessage(msg, '*');
+      emitPrimePerf();
+    };
+
     window.addEventListener('message', ev => {
       if (ev.source !== window || !ev.data) return;
+      if (ev.data.__nds === 'rescan') { window.__ndsRescan(); return; }
       if (ev.data.__nds === 'prime_scan_perf') {
-        try {
-          const urls = performance.getEntriesByType('resource')
-            .map(e => e.name)
-            .filter(u => SUB_URL_RE.test(u));
-          if (urls.length) window.postMessage({ __nds: 'prime_resource_urls', urls }, '*');
-        } catch (e) { /* ignore */ }
+        emitPrimePerf();
       }
       if (ev.data.__nds === 'seek') {
         const v = findActiveVideo([

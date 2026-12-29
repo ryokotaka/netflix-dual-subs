@@ -48,6 +48,11 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>E2E Demo</
 <video></video>
 <script>
 (() => {
+  window.__consoleIssues = [];
+  const origWarn = console.warn.bind(console);
+  const origErr = console.error.bind(console);
+  console.warn = (...a) => { window.__consoleIssues.push(['warn', ...a.map(String)].join(' ')); origWarn(...a); };
+  console.error = (...a) => { window.__consoleIssues.push(['error', ...a.map(String)].join(' ')); origErr(...a); };
   const store = { nds_ai: 'claude', nds_saved: [], nds_settings: { jaBlur: false, jaBottom: true, jaMode: 'literal', showEn: false, subBackdrop: 'none' } };
   const cache = {};
   window.__metrics = { literalCalls: 0, cacheGets: 0, cacheSets: 0, extSubSets: 0 };
@@ -371,7 +376,28 @@ try {
     w2.click();
   })()`);
   await until(`/再読み込み ⌘R/.test(document.querySelector('#nds-pop .nds-ctx')?.textContent || '')`, 'orphaned tab reload guidance in popup');
-  console.log('✓ Context lookup handles fenced JSON and shows ⌘R reload message when extension was reloaded');
+  // Wait for an interval tick while orphaned to verify zero console.warn/error spam
+  await sleep(250);
+  const issuesAfterOrphan = await js(`window.__consoleIssues`);
+  assert.deepEqual(issuesAfterOrphan, [], 'orphaned extension reload must produce ZERO console.warn/error');
+  console.log('✓ Context lookup handles fenced JSON, shows ⌘R reload message, and emits 0 warnings when orphaned');
+
+  // Test clean auto-reattach (re-injecting content.js after reload): must tear down previous instance,
+  // leave exactly ONE #nds-root, restore subtitles, and emit ZERO console warnings/errors!
+  await js(`(async () => {
+    window.chrome.runtime.id = 'e2e-reloaded';
+    const src = await (await fetch('/ext/content.js')).text();
+    const s = document.createElement('script');
+    s.textContent = src;
+    document.body.appendChild(s);
+    setTimeout(() => postMessage({ __nds: 'tracks', site: 'netflix', movieId: '${MOVIE}',
+      tracks: [{ lang: 'en', type: 'subtitles', forced: false, urls: { 'webvtt-lssdh-ios8': '/en.vtt' } }] }, '*'), 150);
+  })()`);
+  await until(`document.querySelectorAll('#nds-root').length === 1 && /Trust me, I can pull it off/.test(document.querySelector('#nds-sub .nds-en')?.textContent || '')`, 'clean re-mount after reload');
+  const remountState = await js(`({ roots: document.querySelectorAll('#nds-root').length, issues: window.__consoleIssues })`);
+  assert.equal(remountState.roots, 1, 're-injected content.js must leave exactly 1 #nds-root');
+  assert.deepEqual(remountState.issues, [], 're-injection must emit ZERO console.warn/error');
+  console.log('✓ Re-injecting content.js tears down cleanly with exactly 1 #nds-root and 0 console warnings');
 } finally {
   ws.close(); chrome.kill(); server.close();
   setTimeout(() => fs.rmSync(profile, { recursive: true, force: true }), 500);

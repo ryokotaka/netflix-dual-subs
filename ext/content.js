@@ -7,6 +7,21 @@
   const SITE = N.detectSite(location.href);
   if (SITE === 'unknown') return;
 
+  // Tear down any previous instance (e.g. after extension reload + auto-reinject) so only one UI & timer loop exist.
+  const instanceId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  document.dispatchEvent(new CustomEvent('nds:teardown', { detail: { by: instanceId } }));
+  document.querySelectorAll('#nds-root').forEach(el => el.remove());
+
+  let destroyed = false;
+  let orphanedShown = false;
+  let mainTickId = null;
+  let domModeObs = null;
+  const isReloaded = e => destroyed || !alive() || N.isReloadedError(e);
+  const warnErr = (tag, e) => {
+    if (isReloaded(e)) { teardownInstance(false); return; }
+    console.warn(tag, e);
+  };
+
   // The learner's language (settings.lang): subtitles are translated into it, the AI
   // explains in it, and the UI is Japanese for Japanese and English for everyone else.
   const lang = () => N.langCode(S.settings.lang);
@@ -69,16 +84,20 @@
   };
 
   // ---------- storage & messaging ----------
-  const alive = () => { try { return !!chrome.runtime.id; } catch (e) { return false; } };
+  const alive = () => { try { return !destroyed && !!chrome.runtime.id; } catch (e) { return false; } };
   const orphaned = () => {
+    teardownInstance(false);
     const msg = L('拡張機能が更新されました。ページを再読み込みしてください', 'The extension was updated. Reload the page.');
-    setStatus(msg);
-    try { flash(msg); } catch (e) { /* root not ready */ }
+    try { setStatus(msg); } catch (e) { /* root not ready */ }
+    if (!orphanedShown) {
+      orphanedShown = true;
+      try { flash(msg); } catch (e) { /* root not ready */ }
+    }
     return false;
   };
   const saveSettings = () => alive() ? chrome.storage.local.set({ nds_settings: S.settings }) : orphaned();
   const saveSaved = () => { refreshSavedWords(); return alive() ? chrome.storage.local.set({ nds_saved: S.saved }) : orphaned(); };
-  const sendBg = msg => !alive() ? (orphaned(), Promise.reject(new Error('extension reloaded'))) : new Promise((res, rej) => {
+  const sendBg = msg => !alive() ? Promise.reject(new Error('extension reloaded')) : new Promise((res, rej) => {
     try {
       chrome.runtime.sendMessage(msg, r => {
         if (chrome.runtime.lastError) return rej(new Error(chrome.runtime.lastError.message));
@@ -92,13 +111,14 @@
   // Fetch inside the page's MAIN world (preserves YouTube/Prime same-origin cookies)
   let pageFetchSeq = 0;
   const pageFetchPending = new Map();
-  window.addEventListener('message', ev => {
+  const onPageFetchMsg = ev => {
     if (ev.source !== window || !ev.data || ev.data.__nds !== 'page_fetch_res') return;
     const p = pageFetchPending.get(ev.data.reqId);
     if (!p) return;
     pageFetchPending.delete(ev.data.reqId);
     if (ev.data.ok) p.res(ev.data.text); else p.rej(new Error(ev.data.error || 'page fetch failed'));
-  });
+  };
+  window.addEventListener('message', onPageFetchMsg);
   function pageFetch(url) {
     return new Promise((res, rej) => {
       const reqId = ++pageFetchSeq;
@@ -374,7 +394,8 @@
     const host = document.fullscreenElement || document.body;
     if (host && root.parentNode !== host) host.appendChild(root);
   }
-  document.addEventListener('fullscreenchange', () => { mount(); syncSubViewport(); });
+  const onFullscreenChange = () => { mount(); syncSubViewport(); };
+  document.addEventListener('fullscreenchange', onFullscreenChange);
 
   let ytControlsObs = null, ytResizeObs = null, ytControlsTarget = null;
   function watchYouTubeControls() {
@@ -577,7 +598,8 @@
     if (prev !== S.ai && S.cues.length && S.settings.jaMode === 'literal') applyJaMode();
   };
   $('.nds-gset', root).onclick = () => (alive() ? chrome.runtime.sendMessage({ type: 'openOptions' }) : orphaned());
-  chrome.storage.onChanged.addListener(ch => { if (ch.nds_ai) setAi(ch.nds_ai.newValue); });
+  const onStorageChange = ch => { if (ch.nds_ai) setAi(ch.nds_ai.newValue); };
+  chrome.storage.onChanged.addListener(onStorageChange);
   enBtn.onclick = () => toggleEn();
   enPill.onclick = () => toggleEn();
   $('.nds-extbtn', root).onclick = () => { extBox.hidden = !extBox.hidden; if (!extBox.hidden) syncExtQueryInput(false); };
@@ -747,7 +769,7 @@
         flash(L(`英語字幕を取得しました（${S.cues.length}行）`, `Loaded ${S.cues.length} English lines`));
       }
     } catch (e) {
-      console.warn('[NDS] 1-click subtitle fetch failed', e);
+      warnErr('[NDS] 1-click subtitle fetch failed', e);
       setExtMsg(L('取得できませんでした：', 'Could not fetch: ') + String(e && e.message ? e.message : e), 'ng');
     } finally {
       S.searchingSubs = false;
@@ -770,7 +792,7 @@
         flash(L('字幕バージョンを切り替えました', 'Switched subtitle version'));
       }
     } catch (e) {
-      console.warn('[NDS] candidate switch failed', e);
+      warnErr('[NDS] candidate switch failed', e);
       setExtMsg(L('切替に失敗しました：', 'Switch failed: ') + String(e && e.message ? e.message : e), 'ng');
     } finally {
       S.searchingSubs = false;
@@ -788,7 +810,7 @@
         flash(L(`外部字幕を読み込みました（${S.cues.length}行）`, `Loaded ${S.cues.length} subtitle lines`));
       }
     } catch (e) {
-      console.warn('[NDS] external file load failed', e);
+      warnErr('[NDS] external file load failed', e);
       setExtMsg(L('字幕ファイルの読み込みに失敗しました：', 'Failed to read subtitle file: ') + String(e && e.message ? e.message : e), 'ng');
     }
   }
@@ -843,22 +865,22 @@
   // Drag-and-drop (.srt / .vtt / .ttml / .dfxp / .zip / .gz) onto the panel or active player window
   let dragDepth = 0;
   const hasFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
-  window.addEventListener('dragenter', e => {
+  const onDragEnter = e => {
     if (!watchId() || !hasFiles(e)) return;
     dragDepth++;
     root.classList.add('nds-dragging');
-  });
-  window.addEventListener('dragover', e => {
+  };
+  const onDragOver = e => {
     if (!watchId() || !hasFiles(e)) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-  });
-  window.addEventListener('dragleave', e => {
+  };
+  const onDragLeave = e => {
     if (!hasFiles(e)) return;
     dragDepth = Math.max(0, dragDepth - 1);
     if (!dragDepth) root.classList.remove('nds-dragging');
-  });
-  window.addEventListener('drop', e => {
+  };
+  const onDrop = e => {
     dragDepth = 0;
     root.classList.remove('nds-dragging');
     if (!watchId() || !e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
@@ -867,7 +889,11 @@
     e.preventDefault();
     e.stopPropagation();
     handleSubtitleFile(f);
-  });
+  };
+  window.addEventListener('dragenter', onDragEnter);
+  window.addEventListener('dragover', onDragOver);
+  window.addEventListener('dragleave', onDragLeave);
+  window.addEventListener('drop', onDrop);
 
   // ---------- subtitle list ----------
   function renderList() {
@@ -942,7 +968,8 @@
   }
 
   let tickCount = 0;
-  setInterval(() => {
+  mainTickId = setInterval(() => {
+    if (!alive()) { teardownInstance(false); return; }
     const id = watchId();
     root.style.display = id ? '' : 'none';
     if (!id) {
@@ -996,8 +1023,8 @@
   }, 100);
 
   // ---------- loading subtitles (Netflix, YouTube, Prime Video) ----------
-  window.addEventListener('message', ev => {
-    if (ev.source !== window || !ev.data) return;
+  const onInjectMsg = ev => {
+    if (destroyed || ev.source !== window || !ev.data) return;
     const d = ev.data;
     if (d.__nds === 'tracks') {
       const movieId = d.movieId || (SITE === 'prime' ? watchId() : '');
@@ -1063,7 +1090,8 @@
     if (d.__nds === 'prime_resource_urls' && SITE === 'prime' && Array.isArray(d.urls)) {
       if (S.movieId && S.source === 'none') tryPrimeResourceUrls(S.movieId, d.urls);
     }
-  });
+  };
+  window.addEventListener('message', onInjectMsg);
 
   function looksEnglish(cues) {
     const sample = cues.slice(0, 12).map(c => c.text).join(' ');
@@ -1250,8 +1278,8 @@
       }
       applyJaMode(); applySettings();
     } catch (e) {
-      if (!alive()) return orphaned();
-      console.warn('[NDS] subtitle load failed', e);
+      if (isReloaded(e)) return orphaned();
+      warnErr('[NDS] subtitle load failed', e);
       setStatus(L('字幕の取得に失敗しました。ページを再読み込みしてください', 'Could not load the subtitles. Reload the page.'));
     } finally {
       if (S.loadingId === id) S.loadingId = null;
@@ -1331,8 +1359,9 @@
     startTranslationPump();
     checkPendingSeek(S.movieId);
     let last = '', switchedYtLang = false;
-    const obs = new MutationObserver(() => {
-      if (S.source !== 'dom') { obs.disconnect(); return; }
+    if (domModeObs) domModeObs.disconnect();
+    const obs = domModeObs = new MutationObserver(() => {
+      if (destroyed || S.source !== 'dom') { obs.disconnect(); return; }
       let text = '';
       if (SITE === 'youtube') {
         text = readYouTubeDomCaption();
@@ -1383,7 +1412,7 @@
       setStatus('');
       pumpTranslations();
     } catch (e) {
-      console.warn('[NDS] translator', e);
+      warnErr('[NDS] translator', e);
       setStatus(L('翻訳の準備に失敗しました', 'Could not set up translation'));
     }
   }
@@ -1392,6 +1421,7 @@
   const googleOk = () => Date.now() - S.googleFailedAt > 10 * 60 * 1000;
   const aiLiteralOk = () => Date.now() - S.aiLiteralFailedAt > 5 * 60 * 1000;
   const startTranslationPump = () => {
+    if (!alive()) { teardownInstance(false); return; }
     if (S.jaSource === 'literal' && S.ai && aiLiteralOk()) return pumpTranslations();
     return googleOk() ? pumpTranslations() : initTranslator(false);
   };
@@ -1404,11 +1434,13 @@
   };
 
   async function translateBatchFast(ens, batchCues) {
+    if (!alive()) throw new Error('extension reloaded');
     const units = ens.map(unitsOf), flat = units.flat();
     let out = null;
     if (googleOk()) {
       try { out = await googleTranslate(flat); } catch (e) {
-        console.warn('[NDS] Google translate failed, trying fallback', e);
+        if (isReloaded(e)) throw e;
+        warnErr('[NDS] Google translate failed, trying fallback', e);
         S.googleFailedAt = Date.now();
       }
     }
@@ -1418,6 +1450,7 @@
       if (tlangCues && tlangCues.length) return N.alignCues(batchCues, tlangCues);
     }
     if (!out) {
+      if (!alive()) throw new Error('extension reloaded');
       if (!S.translator) { initTranslator(false); return null; }
       out = [];
       for (const u of flat) out.push(await S.translator.translate(u));
@@ -1473,6 +1506,7 @@
 
   let pendingPumpFocus = null;
   async function pumpTranslations(focusIdx) {
+    if (!alive()) { teardownInstance(false); return; }
     if (S.translating) {
       pendingPumpFocus = typeof focusIdx === 'number' ? focusIdx : Math.max(0, S.idx);
       return;
@@ -1489,6 +1523,7 @@
     let stale = false;
     try {
       for (;;) {
+        if (!alive()) { teardownInstance(false); break; }
         const from = typeof focusIdx === 'number' ? Math.max(0, focusIdx) : Math.max(0, S.idx);
         const batchIdx = N.planTranslationBatch(cues, from, {
           field,
@@ -1501,6 +1536,7 @@
         // 1) Check persistent local cache first (zero extra requests on rewinds/replays/reloads)
         const keys = batchIdx.map(idx => N.translationCacheKey(S.movieId, lang(), cacheMode, cues[idx].en, idx > 0 ? cues[idx - 1].en : ''));
         const cached = await readCache(keys);
+        if (!alive()) { teardownInstance(false); break; }
         if (S.cues !== cues || S.jaSource !== modeAtStart) { stale = true; break; }
 
         const uncachedIdx = [];
@@ -1531,7 +1567,8 @@
             out = await translateBatchLiteralAi(uncachedEns, contextLines);
             usedAi = true;
           } catch (e) {
-            console.warn('[NDS] AI literal batch failed, falling back to fast MT', e);
+            if (isReloaded(e)) { teardownInstance(false); break; }
+            warnErr('[NDS] AI literal batch failed, falling back to fast MT', e);
             S.aiLiteralFailedAt = Date.now();
             out = await translateBatchFast(uncachedEns, uncachedCues);
           }
@@ -1539,7 +1576,7 @@
           out = await translateBatchFast(uncachedEns, uncachedCues);
         }
 
-        if (S.cues !== cues) { stale = true; break; }
+        if (destroyed || S.cues !== cues) { stale = !destroyed; break; }
         if (!out) break;
 
         const toCache = {};
@@ -1565,9 +1602,9 @@
         if (isAiLit && !usedAi) { S.jaSource = 'machine'; stale = true; break; } // continue smoothly in fast MT mode
         focusIdx = undefined;
       }
-    } catch (e) { console.warn('[NDS] translate', e); }
+    } catch (e) { warnErr('[NDS] translate', e); }
     S.translating = false;
-    if (stale || pendingPumpFocus !== null) {
+    if (!destroyed && alive() && (stale || pendingPumpFocus !== null)) {
       const nextFocus = pendingPumpFocus;
       pendingPumpFocus = null;
       pumpTranslations(nextFocus !== null ? nextFocus : undefined);
@@ -1756,7 +1793,7 @@
       });
       lmState = 'ready';
     } catch (e) {
-      console.warn('[NDS] LanguageModel', e);
+      warnErr('[NDS] LanguageModel', e);
       lmState = 'downloadable';
     }
   }
@@ -1805,7 +1842,7 @@
       show(await ctxCache.get(key));
       if (request) recordHistory(ctx, ctx.ctxInfo);
     } catch (e) {
-      console.warn('[NDS] context meaning', e);
+      warnErr('[NDS] context meaning', e);
       ctxCache.delete(key);
       if (hoverCtx === ctx) renderContextError(box, e);
     }
@@ -2120,8 +2157,8 @@
   });
 
   // ---------- keyboard shortcuts ----------
-  window.addEventListener('keydown', e => {
-    if (!watchId()) return;
+  const onKeyDown = e => {
+    if (destroyed || !watchId()) return;
     const key = N.resolveShortcut(e);
     if (!key) return;
     e.preventDefault(); e.stopImmediatePropagation();
@@ -2140,7 +2177,42 @@
     if (key === 'next') target = Math.min(S.cues.length - 1, cur + 1);
     seekToCue(target);
     if (v && v.paused) v.play();
-  }, true);
+  };
+  window.addEventListener('keydown', onKeyDown, true);
+
+  function onTeardown(ev) {
+    if (ev && ev.detail && ev.detail.by === instanceId) return;
+    teardownInstance(true);
+  }
+  document.addEventListener('nds:teardown', onTeardown);
+
+  function teardownInstance(removeUi) {
+    if (removeUi) {
+      try { root.remove(); } catch (e) { /* ignore */ }
+    }
+    if (destroyed) return;
+    destroyed = true;
+    if (mainTickId !== null) { clearInterval(mainTickId); mainTickId = null; }
+    clearTimeout(fallbackTimer);
+    clearTimeout(scrollPumpTimer);
+    clearTimeout(hideTimer);
+    clearTimeout(ctxSaveTimer);
+    if (ytControlsObs) { ytControlsObs.disconnect(); ytControlsObs = null; }
+    if (ytResizeObs) { ytResizeObs.disconnect(); ytResizeObs = null; }
+    if (domModeObs) { domModeObs.disconnect(); domModeObs = null; }
+    window.removeEventListener('message', onPageFetchMsg);
+    window.removeEventListener('message', onInjectMsg);
+    window.removeEventListener('resize', syncSubViewport);
+    window.removeEventListener('scroll', syncSubViewport);
+    window.removeEventListener('dragenter', onDragEnter);
+    window.removeEventListener('dragover', onDragOver);
+    window.removeEventListener('dragleave', onDragLeave);
+    window.removeEventListener('drop', onDrop);
+    window.removeEventListener('keydown', onKeyDown, true);
+    document.removeEventListener('fullscreenchange', onFullscreenChange);
+    document.removeEventListener('nds:teardown', onTeardown);
+    try { chrome.storage.onChanged.removeListener(onStorageChange); } catch (e) { /* ignore */ }
+  }
 
   function seekToCue(k) {
     const c = S.cues[k]; if (!c) return;
@@ -2161,6 +2233,7 @@
   }
 
   chrome.storage.local.get(['nds_settings', 'nds_saved', 'nds_ai'], r => {
+    if (destroyed) return;
     const saved = r.nds_settings || {};
     Object.assign(S.settings, saved);
     // showEn is session-only: always start ON on fresh page/video load and clean up any legacy stored false
@@ -2183,6 +2256,9 @@
     setAi(r.nds_ai);
     applyUiLang();
     applySettings(); applyJaMode();
+    // Ask an already-installed MAIN-world inject.js (e.g. after extension reload) to re-emit tracks/subtitles immediately
+    window.postMessage({ __nds: 'rescan' }, '*');
   });
+  if (watchId()) mount();
   applySettings();
 })();

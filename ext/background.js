@@ -472,6 +472,48 @@ function recordUsage(u, target) {
   }).catch(e => console.warn('[NDS] usage log', e));
 }
 
+// Smoothly re-attach content scripts to already-open Netflix / YouTube / Prime Video tabs
+// whenever the extension is installed or reloaded, so open tabs do not become orphaned.
+const SUPPORTED_TAB_URLS = [
+  'https://www.netflix.com/*',
+  '*://*.youtube.com/*',
+  '*://*.amazon.co.jp/*',
+  '*://*.primevideo.com/*',
+  '*://*.amazon.com/*',
+];
+
+let reattachInFlight = null;
+async function reattachOpenTabs() {
+  if (reattachInFlight) return reattachInFlight;
+  reattachInFlight = (async () => {
+    if (!chrome.tabs || !chrome.scripting) return;
+    let tabs = [];
+    try {
+      tabs = await chrome.tabs.query({ url: SUPPORTED_TAB_URLS });
+    } catch (e) { return; }
+    for (const tab of tabs) {
+      if (!tab || !tab.id || tab.discarded) continue;
+      try {
+        await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: ['styles.css'] });
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['inject.js'], world: 'MAIN' });
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['lib.js', 'content.js'], world: 'ISOLATED' });
+      } catch (e) { /* restricted, closing, or not yet ready — ignore silently */ }
+    }
+  })().finally(() => { reattachInFlight = null; });
+  return reattachInFlight;
+}
+
+// chrome.storage.session survives normal MV3 service-worker idle restarts, but is cleared on
+// every extension reload (chrome://extensions ↻ or chrome.runtime.reload()) and browser start.
+// Using it guarantees open tabs are reattached once per reload without re-injecting on SW wake.
+if (chrome.storage && chrome.storage.session) {
+  chrome.storage.session.get('nds_reattached').then(({ nds_reattached }) => {
+    if (nds_reattached) return;
+    chrome.storage.session.set({ nds_reattached: Date.now() }).catch(() => {});
+    reattachOpenTabs().catch(() => {});
+  }).catch(() => {});
+}
+
 // the model choice rules may have changed with this version: pick again
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   chrome.storage.local.remove(['nds_gemini_model', 'nds_gemini_thinking']);
@@ -479,6 +521,10 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   // automatic backup must not overwrite it (see writeBackup).
   if (reason === 'install') await chrome.storage.local.set({ nds_fresh_install: Date.now() });
   if (await autoRestore()) chrome.runtime.openOptionsPage(); // there: the result, and the API key fields
+  if (chrome.storage && chrome.storage.session) {
+    chrome.storage.session.set({ nds_reattached: Date.now() }).catch(() => {});
+  }
+  reattachOpenTabs().catch(() => {});
 });
 
 // tools/install.sh --with-backups puts backup files in restore/ next to the extension.
