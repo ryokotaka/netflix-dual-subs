@@ -1,20 +1,40 @@
 {
   "manifest_version": 3,
   "name": "Netflix Dual Subs (personal)",
-  "version": "0.2.0",
-  "description": "英語＋日本語の二重字幕、字幕一覧、熟語対応のホバー辞書。自分用。",
+  "version": "0.3.0",
+  "description": "Netflix・Amazon Prime Video・YouTube対応。英語＋直訳日本語の二重字幕、外部SRT読み込み、字幕一覧、熟語対応ホバー辞書。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoZL4LwiJpT4iEJ21KVliNX0JjOTeukn/1N81kFHg4GKWfqorBhwdgXO4TRMzyfYn7uKi1k7swg7pf4POk3KzlsboYK8IUsT77vUNtiWhrhhAeR59QiKAD8y8grkNhbtFxxoBSf7eu8F/pBmPe88rIBesHsHb5XEKsJKHi6nO8BcP0awecDpABwLqzC93db9aJnxMB05awQUgcm0L8e3Kxjgm5CW169bzOt5yHO1wyAGKcWe7cZZCsi+E6X2qSVknggqIcshQKRZyR9O+HdXKedKE+ZUI5DVtldA1x86MRZB9/l5knC8Bl27W8j7f4EU4oUW7EcqujJzG7FvQ+O8UVQIDAQAB",
   "permissions": [
     "storage",
     "unlimitedStorage",
     "downloads",
     "downloads.ui",
-    "alarms"
+    "alarms",
+    "scripting"
   ],
   "host_permissions": [
     "https://www.netflix.com/*",
     "https://*.nflxvideo.net/*",
     "https://*.nflxso.net/*",
+    "*://*.youtube.com/*",
+    "*://*.amazon.co.jp/*",
+    "*://*.primevideo.com/*",
+    "*://*.amazon.com/*",
+    "https://*.aiv-cdn.net/*",
+    "https://*.aiv-delivery.net/*",
+    "https://*.pv-cdn.net/*",
+    "https://*.cloudfront.net/*",
+    "https://*.akamaihd.net/*",
+    "https://*.media-amazon.com/*",
+    "https://*.ssl-images-amazon.com/*",
+    "https://v3.sg.media-imdb.com/*",
+    "https://ja.wikipedia.org/*",
+    "https://www.wikidata.org/*",
+    "https://v3-cinemeta.strem.io/*",
+    "https://opensubtitles-v3.strem.io/*",
+    "https://*.strem.io/*",
+    "https://rest.opensubtitles.org/*",
+    "https://dl.opensubtitles.org/*",
     "https://translate.googleapis.com/*",
     "https://generativelanguage.googleapis.com/*",
     "https://api.anthropic.com/*"
@@ -25,7 +45,11 @@
   "content_scripts": [
     {
       "matches": [
-        "https://www.netflix.com/*"
+        "https://www.netflix.com/*",
+        "*://*.youtube.com/*",
+        "*://*.amazon.co.jp/*",
+        "*://*.primevideo.com/*",
+        "*://*.amazon.com/*"
       ],
       "js": [
         "inject.js"
@@ -35,7 +59,11 @@
     },
     {
       "matches": [
-        "https://www.netflix.com/*"
+        "https://www.netflix.com/*",
+        "*://*.youtube.com/*",
+        "*://*.amazon.co.jp/*",
+        "*://*.primevideo.com/*",
+        "*://*.amazon.com/*"
       ],
       "js": [
         "lib.js",
@@ -53,7 +81,11 @@
         "dict.json"
       ],
       "matches": [
-        "https://www.netflix.com/*"
+        "https://www.netflix.com/*",
+        "*://*.youtube.com/*",
+        "*://*.amazon.co.jp/*",
+        "*://*.primevideo.com/*",
+        "*://*.amazon.com/*"
       ]
     }
   ],

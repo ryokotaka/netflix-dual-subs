@@ -1,6 +1,9 @@
 // Fetches subtitle files for the content script (avoids CORS problems on the CDN),
-// and translates text with Google Translate's free web endpoint.
-importScripts('keystore.js');
+// resolves titles -> IMDb ID -> zero-key English subtitles (Stremio OSv3 + OpenSubtitles REST),
+// translates text (AI literal batches + Google Translate fallback), caches translations
+// and external subtitles in IndexedDB, and manages daily backups.
+importScripts('keystore.js', 'lib.js');
+const N = self.NDS;
 
 // Older versions kept the API keys in chrome.storage.local, which content scripts can
 // read; move them into the keystore once and set the flag content.js looks at.
@@ -11,6 +14,136 @@ importScripts('keystore.js');
   if ('nds_claude_key' in old || 'nds_gemini_key' in old) await chrome.storage.local.remove(['nds_claude_key', 'nds_gemini_key']);
   await keystore.updateFlag();
 })().catch(e => console.warn('[NDS] key migration', e));
+
+// ---------- IndexedDB cache (shared across Netflix / YouTube / Prime Video) ----------
+// Keeps literal translations (zero extra requests on rewinds/replays/reloads) and
+// uploaded external subtitles per video without bloating chrome.storage.local or backups.
+const cacheDb = (() => {
+  const MAX_TRANSLATIONS = 50000;
+  const MAX_EXTSUBS = 100;
+  const open = new Promise((resolve, reject) => {
+    const req = indexedDB.open('nds-cache', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('translations')) db.createObjectStore('translations');
+      if (!db.objectStoreNames.contains('extsubs')) db.createObjectStore('extsubs');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+
+  async function getMany(keys) {
+    if (!Array.isArray(keys) || !keys.length) return {};
+    const db = await open;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('translations', 'readonly');
+      const store = tx.objectStore('translations');
+      const hits = {};
+      for (const k of keys) {
+        const req = store.get(k);
+        req.onsuccess = () => { if (req.result && typeof req.result.t === 'string') hits[k] = req.result.t; };
+      }
+      tx.oncomplete = () => resolve(hits);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  let writeCount = 0;
+  async function setMany(entries) {
+    const pairs = Object.entries(entries || {}).filter(([, v]) => typeof v === 'string' && v.trim());
+    if (!pairs.length) return;
+    const db = await open;
+    const now = Date.now();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('translations', 'readwrite');
+      const store = tx.objectStore('translations');
+      for (const [k, t] of pairs) store.put({ t, at: now }, k);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    if (++writeCount % 25 === 0) pruneStore('translations', MAX_TRANSLATIONS).catch(() => {});
+  }
+
+  async function clearTranslations() {
+    const db = await open;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('translations', 'readwrite');
+      tx.objectStore('translations').clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function countTranslations() {
+    const db = await open;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('translations', 'readonly');
+      const req = tx.objectStore('translations').count();
+      tx.oncomplete = () => resolve(req.result || 0);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function getExtSub(movieId) {
+    if (!movieId) return null;
+    const db = await open;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('extsubs', 'readonly');
+      const req = tx.objectStore('extsubs').get(String(movieId));
+      tx.oncomplete = () => resolve(req.result || null);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function setExtSub(movieId, payload) {
+    if (!movieId) return;
+    const db = await open;
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('extsubs', 'readwrite');
+      const store = tx.objectStore('extsubs');
+      if (!payload || !payload.text) store.delete(String(movieId));
+      else store.put({ name: payload.name || '', text: payload.text, offsetMs: Number(payload.offsetMs) || 0, at: Date.now() }, String(movieId));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    pruneStore('extsubs', MAX_EXTSUBS).catch(() => {});
+  }
+
+  async function pruneStore(name, maxEntries) {
+    const db = await open;
+    const total = await new Promise((resolve, reject) => {
+      const tx = db.transaction(name, 'readonly');
+      const req = tx.objectStore(name).count();
+      tx.oncomplete = () => resolve(req.result || 0);
+      tx.onerror = () => reject(tx.error);
+    });
+    if (total <= maxEntries) return;
+    const drop = Math.max(1, Math.floor(total - maxEntries * 0.9));
+    const items = await new Promise((resolve, reject) => {
+      const out = [];
+      const tx = db.transaction(name, 'readonly');
+      const req = tx.objectStore(name).openCursor();
+      req.onsuccess = () => {
+        const cur = req.result;
+        if (!cur) return;
+        out.push([cur.key, (cur.value && cur.value.at) || 0]);
+        cur.continue();
+      };
+      tx.oncomplete = () => resolve(out);
+      tx.onerror = () => reject(tx.error);
+    });
+    items.sort((a, b) => a[1] - b[1]);
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(name, 'readwrite');
+      const store = tx.objectStore(name);
+      for (const [k] of items.slice(0, drop)) store.delete(k);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  return { getMany, setMany, clearTranslations, countTranslations, getExtSub, setExtSub };
+})();
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.type === 'fetchText') {
@@ -36,6 +169,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch(e => sendResponse({ ok: false, error: String(e) }));
     return true;
   }
+  if (msg && msg.type === 'translateLiteral') {
+    translateLiteral(msg)
+      .then(text => sendResponse({ ok: true, text }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
   if (msg && msg.type === 'geminiBench') {
     geminiBench(msg)
       .then(results => sendResponse({ ok: true, results }))
@@ -56,10 +195,219 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch(e => sendResponse({ ok: false, error: String(e) }));
     return true;
   }
+  if (msg && msg.type === 'cacheGet') {
+    cacheDb.getMany(msg.keys)
+      .then(hits => sendResponse({ ok: true, hits }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg && msg.type === 'cacheSet') {
+    cacheDb.setMany(msg.entries)
+      .then(() => sendResponse({ ok: true }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg && msg.type === 'cacheStats') {
+    cacheDb.countTranslations()
+      .then(count => sendResponse({ ok: true, count }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg && msg.type === 'cacheClear') {
+    cacheDb.clearTranslations()
+      .then(() => sendResponse({ ok: true }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg && msg.type === 'extSubGet') {
+    cacheDb.getExtSub(msg.movieId)
+      .then(sub => sendResponse({ ok: true, sub }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg && msg.type === 'extSubSet') {
+    cacheDb.setExtSub(msg.movieId, msg.payload)
+      .then(() => sendResponse({ ok: true }))
+      .catch(e => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg && msg.type === 'searchSubtitles') {
+    searchAndAutoLoadSubtitles(msg.query)
+      .then(r => sendResponse({ ok: true, ...r }))
+      .catch(e => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
+  if (msg && msg.type === 'downloadSubtitle') {
+    downloadSubtitleCandidate(msg.candidate)
+      .then(subtitle => sendResponse({ ok: true, subtitle }))
+      .catch(e => sendResponse({ ok: false, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
 });
 
+// ---------- One-click English subtitle search & download (zero API key) ----------
+const WIKI_API_UA = 'NetflixDualSubs/0.3 (https://github.com/ryokotaka/netflix-dual-subs)';
+
+async function fetchJson(url, opts = {}) {
+  const r = await fetch(url, { credentials: 'omit', ...opts });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+
+async function imdbSuggest(query, info) {
+  const q = String(query || '').trim();
+  if (!q) return null;
+  const first = /^[a-z0-9]/i.test(q) ? q[0].toLowerCase() : 'x';
+  const url = `https://v3.sg.media-imdb.com/suggestion/${first}/${encodeURIComponent(q)}.json`;
+  const data = await fetchJson(url);
+  return N.pickImdbSuggestion(data, info);
+}
+
+async function resolveViaJaWikipedia(title, info) {
+  const headers = { 'Api-User-Agent': WIKI_API_UA };
+  for (const suffix of [' 映画', '']) {
+    try {
+      const sUrl = `https://ja.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(title + suffix)}&srlimit=3&format=json&origin=*`;
+      const sData = await fetchJson(sUrl, { headers });
+      const hits = (sData && sData.query && sData.query.search) || [];
+      if (!hits.length) continue;
+      const titles = hits.map(h => h.title).join('|');
+      const pUrl = `https://ja.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(titles)}&prop=pageprops|langlinks&lllang=en&format=json&origin=*`;
+      const pData = await fetchJson(pUrl, { headers });
+      const pages = Object.values((pData && pData.query && pData.query.pages) || {});
+      for (const page of pages) {
+        const qid = page.pageprops && page.pageprops.wikibase_item;
+        if (qid) {
+          try {
+            const wd = await fetchJson(`https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${encodeURIComponent(qid)}&props=claims|labels&languages=en&format=json&origin=*`, { headers });
+            const ent = wd && wd.entities && wd.entities[qid];
+            const p345 = ent && ent.claims && ent.claims.P345 && ent.claims.P345[0] && ent.claims.P345[0].mainsnak && ent.claims.P345[0].mainsnak.datavalue && ent.claims.P345[0].mainsnak.datavalue.value;
+            if (p345 && /^tt\d+$/i.test(p345)) {
+              const enLabel = (ent.labels && ent.labels.en && ent.labels.en.value) || title;
+              return { imdbId: p345.toLowerCase(), title: enLabel, year: info.year || null, type: info.isSeries ? 'series' : 'movie' };
+            }
+          } catch (e) { /* Wikidata rate-limited: fall through to English langlink */ }
+        }
+        const enLink = page.langlinks && page.langlinks[0] && page.langlinks[0]['*'];
+        if (enLink) {
+          const enTitle = enLink.replace(/\s*\([^)]*(?:film|movie|TV series|miniseries|television)[^)]*\)\s*$/i, '').trim();
+          const hit = await imdbSuggest(enTitle, { ...info, cleanTitle: enTitle });
+          if (hit) return hit;
+        }
+      }
+    } catch (e) { /* try next suffix */ }
+  }
+  return null;
+}
+
+async function resolveViaCinemeta(title, info) {
+  const types = info.isSeries ? ['series', 'movie'] : ['movie', 'series'];
+  for (const t of types) {
+    try {
+      const data = await fetchJson(`https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(title)}.json`);
+      const metas = (data && Array.isArray(data.metas)) ? data.metas : [];
+      const hit = metas.find(m => m && /^tt\d+$/i.test(m.imdb_id || m.id || ''));
+      if (hit) {
+        const y = hit.releaseInfo ? parseInt(String(hit.releaseInfo).slice(0, 4), 10) : null;
+        return { imdbId: (hit.imdb_id || hit.id).toLowerCase(), title: hit.name || title, year: Number.isFinite(y) ? y : null, type: t };
+      }
+    } catch (e) { /* ignore */ }
+  }
+  return null;
+}
+
+async function resolveTitleToImdb(info) {
+  if (info.imdbId) {
+    return { imdbId: info.imdbId, title: info.cleanTitle || info.imdbId, year: info.year || null, type: info.isSeries ? 'series' : 'movie' };
+  }
+  const q = info.cleanTitle;
+  if (!q) throw new Error('作品名を入力してください');
+
+  // 1) IMDb suggest handles both English and Japanese titles directly
+  try {
+    const hit = await imdbSuggest(q, info);
+    if (hit) return hit;
+  } catch (e) { /* fall through */ }
+
+  // 2) Japanese Wikipedia -> Wikidata P345 / English langlink -> IMDb suggest
+  if (/[\u3040-\u30ff\u4e00-\u9faf]/.test(q)) {
+    const wpHit = await resolveViaJaWikipedia(q, info);
+    if (wpHit) return wpHit;
+  }
+
+  // 3) Stremio Cinemeta catalog fallback
+  const cmHit = await resolveViaCinemeta(q, info);
+  if (cmHit) return cmHit;
+
+  throw new Error(`作品が見つかりませんでした: ${q}`);
+}
+
+async function fetchSubtitleCandidates(resolved, info) {
+  const all = [];
+  const isSeries = info.isSeries || (resolved.type === 'series' && info.season != null && info.episode != null);
+  const imdbId = resolved.imdbId;
+
+  // Provider 1: Stremio OpenSubtitles v3 (UTF-8 cleaned, zero-key)
+  try {
+    const stremioUrl = isSeries
+      ? `https://opensubtitles-v3.strem.io/subtitles/series/${encodeURIComponent(imdbId)}:${info.season}:${info.episode}.json`
+      : `https://opensubtitles-v3.strem.io/subtitles/movie/${encodeURIComponent(imdbId)}.json`;
+    const data = await fetchJson(stremioUrl);
+    all.push(...N.normalizeStremioSubtitles(data));
+  } catch (e) {
+    console.warn('[NDS] Stremio OSv3 lookup failed', e);
+  }
+
+  // Provider 2: OpenSubtitles Legacy REST (fallback or supplement when < 3 hits)
+  if (all.length < 3) {
+    try {
+      const numId = imdbId.replace(/^tt/i, '');
+      const osUrl = isSeries
+        ? `https://rest.opensubtitles.org/search/episode-${info.episode}/imdbid-${numId}/season-${info.season}/sublanguageid-eng`
+        : `https://rest.opensubtitles.org/search/imdbid-${numId}/sublanguageid-eng`;
+      const data = await fetchJson(osUrl, { headers: { 'X-User-Agent': 'TemporaryUserAgent' } });
+      all.push(...N.normalizeOpenSubtitlesRest(data));
+    } catch (e) {
+      console.warn('[NDS] OpenSubtitles REST lookup failed', e);
+    }
+  }
+
+  return N.rankSubtitleCandidates(all, 8);
+}
+
+async function downloadSubtitleCandidate(candidate) {
+  if (!candidate || !candidate.url) throw new Error('無効な字幕候補です');
+  const r = await fetch(candidate.url, { credentials: 'omit' });
+  if (!r.ok) throw new Error('字幕ダウンロード失敗 HTTP ' + r.status);
+  const buf = await r.arrayBuffer();
+  const extracted = await N.extractSubtitleFromBytes(buf, candidate.fileName || 'subtitle.srt');
+  const cues = N.stripSubtitleAds(N.parseSubtitles(extracted.text));
+  if (!cues.length) throw new Error('字幕ファイルに有効なセリフがありませんでした');
+  return { name: extracted.name || candidate.fileName || 'subtitle.srt', text: extracted.text, cueCount: cues.length };
+}
+
+async function searchAndAutoLoadSubtitles(query) {
+  const info = N.parseTitleQuery(query);
+  const resolved = await resolveTitleToImdb(info);
+  const candidates = await fetchSubtitleCandidates(resolved, info);
+  if (!candidates.length) {
+    throw new Error(`英語字幕が見つかりませんでした (${resolved.title}${resolved.year ? ' ' + resolved.year : ''})`);
+  }
+  let lastErr = null;
+  for (let i = 0; i < Math.min(3, candidates.length); i++) {
+    try {
+      const subtitle = await downloadSubtitleCandidate(candidates[i]);
+      return { resolved, candidates, pickedIndex: i, subtitle };
+    } catch (e) {
+      lastErr = e;
+      console.warn('[NDS] subtitle candidate download failed, trying next', i, e);
+    }
+  }
+  throw lastErr || new Error('英語字幕のダウンロードに失敗しました');
+}
+
 // Unofficial endpoint (the one browser translators use): no key, no billing, but it
-// can rate-limit (HTTP 429) or go away. The caller falls back to Chrome's translator.
+// can rate-limit (HTTP 429) or go away. The caller falls back to YouTube tlang / Chrome's translator.
 async function gtranslate(text, tl = 'ja') {
   const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=${encodeURIComponent(tl)}&dt=t&q=` + encodeURIComponent(text);
   const r = await fetch(url, { credentials: 'omit' });
@@ -68,10 +416,19 @@ async function gtranslate(text, tl = 'ja') {
   return d[0].map(s => s[0] || '').join('');
 }
 
+// Batched literal subtitle translation using whichever AI key is configured (Claude or Gemini).
+async function translateLiteral({ provider, system, prompt, schema, geminiSchema, count }) {
+  const useClaude = provider === 'claude' || (!provider && !!(await keystore.get('claude')));
+  if (useClaude) {
+    return claude({ system, prompt, schema, maxTokens: 2048, usageTarget: `[literal] ${count || 0} lines` });
+  }
+  return gemini({ system, prompt, schema: geminiSchema || schema });
+}
+
 // Claude API (key from the Claude Console, saved in the settings). Prepaid credits with
 // auto-reload off, so it can't cost more than was bought. Raw HTTP because this
 // extension has no build step to bundle the SDK.
-async function claude({ system, prompt, schema }) {
+async function claude({ system, prompt, schema, maxTokens = 1024, usageTarget }) {
   const key = await keystore.get('claude');
   if (!key) throw new Error('no Claude API key');
   const r = await fetch('https://api.anthropic.com/v1/messages', {
@@ -84,7 +441,7 @@ async function claude({ system, prompt, schema }) {
     },
     body: JSON.stringify({
       model: 'claude-haiku-5-5',
-      max_tokens: 1024,
+      max_tokens: maxTokens,
       thinking: { type: 'disabled' }, // a short lookup: answer right away (allowed at effort high or below)
       output_config: { effort: 'low', format: { type: 'json_schema', schema } },
       system,
@@ -93,7 +450,7 @@ async function claude({ system, prompt, schema }) {
   });
   if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + (await r.text()).slice(0, 800));
   const d = await r.json();
-  if (d.usage) recordUsage(d.usage, (prompt.match(/(?:対象|Target): (.*)$/m) || [])[1] || '');
+  if (d.usage) recordUsage(d.usage, usageTarget || (prompt.match(/(?:対象|Target): (.*)$/m) || [])[1] || '');
   if (d.stop_reason === 'refusal') throw new Error('refusal');
   return d.content.filter(b => b.type === 'text').map(b => b.text).join('');
 }
@@ -115,6 +472,48 @@ function recordUsage(u, target) {
   }).catch(e => console.warn('[NDS] usage log', e));
 }
 
+// Smoothly re-attach content scripts to already-open Netflix / YouTube / Prime Video tabs
+// whenever the extension is installed or reloaded, so open tabs do not become orphaned.
+const SUPPORTED_TAB_URLS = [
+  'https://www.netflix.com/*',
+  '*://*.youtube.com/*',
+  '*://*.amazon.co.jp/*',
+  '*://*.primevideo.com/*',
+  '*://*.amazon.com/*',
+];
+
+let reattachInFlight = null;
+async function reattachOpenTabs() {
+  if (reattachInFlight) return reattachInFlight;
+  reattachInFlight = (async () => {
+    if (!chrome.tabs || !chrome.scripting) return;
+    let tabs = [];
+    try {
+      tabs = await chrome.tabs.query({ url: SUPPORTED_TAB_URLS });
+    } catch (e) { return; }
+    for (const tab of tabs) {
+      if (!tab || !tab.id || tab.discarded) continue;
+      try {
+        await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: ['styles.css'] });
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['inject.js'], world: 'MAIN' });
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['lib.js', 'content.js'], world: 'ISOLATED' });
+      } catch (e) { /* restricted, closing, or not yet ready — ignore silently */ }
+    }
+  })().finally(() => { reattachInFlight = null; });
+  return reattachInFlight;
+}
+
+// chrome.storage.session survives normal MV3 service-worker idle restarts, but is cleared on
+// every extension reload (chrome://extensions ↻ or chrome.runtime.reload()) and browser start.
+// Using it guarantees open tabs are reattached once per reload without re-injecting on SW wake.
+if (chrome.storage && chrome.storage.session) {
+  chrome.storage.session.get('nds_reattached').then(({ nds_reattached }) => {
+    if (nds_reattached) return;
+    chrome.storage.session.set({ nds_reattached: Date.now() }).catch(() => {});
+    reattachOpenTabs().catch(() => {});
+  }).catch(() => {});
+}
+
 // the model choice rules may have changed with this version: pick again
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   chrome.storage.local.remove(['nds_gemini_model', 'nds_gemini_thinking']);
@@ -122,6 +521,10 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   // automatic backup must not overwrite it (see writeBackup).
   if (reason === 'install') await chrome.storage.local.set({ nds_fresh_install: Date.now() });
   if (await autoRestore()) chrome.runtime.openOptionsPage(); // there: the result, and the API key fields
+  if (chrome.storage && chrome.storage.session) {
+    chrome.storage.session.set({ nds_reattached: Date.now() }).catch(() => {});
+  }
+  reattachOpenTabs().catch(() => {});
 });
 
 // tools/install.sh --with-backups puts backup files in restore/ next to the extension.
@@ -149,10 +552,11 @@ const GEMINI = 'https://generativelanguage.googleapis.com/v1beta/';
 // thinkingBudget; try them in order and remember the first one the model accepts.
 const THINKING = [{ thinkingLevel: 'minimal' }, { thinkingLevel: 'low' }, { thinkingBudget: 0 }, null];
 
-async function gemini({ system, prompt, schema, model }) {
+async function gemini({ system, prompt, schema, model, _retried404 = false }) {
   const key = await keystore.get('gemini');
   const { nds_gemini_thinking: thinking = {} } = await chrome.storage.local.get('nds_gemini_thinking');
   if (!key) throw new Error('no Gemini API key');
+  const explicitModel = !!model;
   model = model || await geminiModel(key);
   const saved = thinking[model] || 0; // per model: which THINKING entry it accepts
   for (let i = saved; i < THINKING.length; i++) {
@@ -168,7 +572,12 @@ async function gemini({ system, prompt, schema, model }) {
         generationConfig,
       }),
     });
-    if (r.status === 404) await chrome.storage.local.remove('nds_gemini_model'); // model retired: pick again next time
+    if (r.status === 404) {
+      await chrome.storage.local.remove(['nds_gemini_model', 'nds_gemini_thinking']); // model retired: pick again
+      if (!explicitModel && !_retried404) {
+        return gemini({ system, prompt, schema, _retried404: true });
+      }
+    }
     if (!r.ok) {
       const body = await r.text();
       if (r.status === 400 && /think/i.test(body) && i < THINKING.length - 1) continue; // this setting isn't supported
@@ -176,7 +585,9 @@ async function gemini({ system, prompt, schema, model }) {
     }
     if (i !== saved) await chrome.storage.local.set({ nds_gemini_thinking: { ...thinking, [model]: i } });
     const d = await r.json();
-    return d.candidates[0].content.parts.filter(p => !p.thought).map(p => p.text || '').join('');
+    const parts = d && d.candidates && d.candidates[0] && d.candidates[0].content && d.candidates[0].content.parts;
+    if (!Array.isArray(parts) || !parts.length) throw new Error('empty Gemini response');
+    return parts.filter(p => !p.thought).map(p => p.text || '').join('');
   }
 }
 

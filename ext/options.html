@@ -24,8 +24,8 @@
 </head>
 <body>
 <main>
-  <h1 data-en="Netflix Dual Subs settings">Netflix Dual Subs 設定</h1>
-  <p class="note" style="margin-top:0" data-en="AI for word explanations: Claude Haiku (fast) with a Claude key, otherwise Gemini, otherwise Chrome's built-in AI.">単語の解説に使うAI：Claude のキーがあれば Claude Haiku（速い）、無ければ Gemini、どちらも無ければ Chrome 内蔵AI。</p>
+  <h1 data-en="Dual Subs settings (Netflix · Prime Video · YouTube)">Dual Subs 設定（Netflix・Prime Video・YouTube）</h1>
+  <p class="note" style="margin-top:0" data-en="AI for contextual word explanations and Literal Japanese dual subtitles: Claude Haiku (fast) with a Claude key, otherwise Gemini, otherwise Chrome's built-in AI + free fast machine translation.">単語の文脈解説と「直訳日本語」字幕に使うAI：Claude のキーがあれば Claude Haiku（速い）、無ければ Gemini、どちらも無ければ Chrome 内蔵AI＋無料機械翻訳。直訳結果はローカルにキャッシュされるため、巻き戻しや再視聴で追加リクエストは発生しません。</p>
 
   <label for="ckey" data-en="Claude API key (recommended)">Claude APIキー（おすすめ）</label>
   <input id="ckey" type="password" placeholder="sk-ant-..." autocomplete="off">
@@ -40,6 +40,10 @@
     クレジットは前払い（Billing で購入）。<b>自動チャージ（auto-reload）をオンにしなければ、買った分以上はかかりません</b>。
     残高がなくなると止まるだけです。送った内容はAIの学習には使われません。
   </div>
+
+  <h2 data-en="Translation cache">直訳・翻訳キャッシュ</h2>
+  <div id="cstats" class="note" style="margin-top:0"></div>
+  <div class="row"><button id="ccacheclear" data-en="Clear translation cache">翻訳キャッシュを消去</button></div>
 
   <h2 data-en="Backup">バックアップ</h2>
   <div class="note" style="margin-top:0" data-en="Saved words, the lookup history, AI explanations and settings are saved once a day (when something changed) to <b>NetflixDualSubs/backup.json</b> in your Downloads folder, plus a backup-year-month.json each month. <b>API keys are never included</b> (enter them again after restoring).">
