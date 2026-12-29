@@ -179,6 +179,58 @@
     return mergeSameTimeCues(cues);
   }
 
+  // Split overly long cues (e.g. multi-sentence YouTube ASR blocks) at natural sentence/clause
+  // boundaries so subtitles stay concise (1-2 lines) instead of tall 3-4 line paragraphs.
+  function splitLongCues(cues, maxChars = 95) {
+    const out = [];
+    for (const c of cues || []) {
+      const text = String(c.text || '').replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      if (text.length <= maxChars) { out.push({ start: c.start, end: c.end, text }); continue; }
+      const parts = [];
+      let rem = text;
+      while (rem.length > maxChars) {
+        let cut = -1;
+        // Prefer sentence end (. ? !) in the middle 30%..95% of maxChars
+        const windowStr = rem.slice(0, maxChars + 1);
+        const minCut = Math.floor(maxChars * 0.35);
+        for (let i = windowStr.length - 1; i >= minCut; i--) {
+          if (/[.!?]/.test(windowStr[i]) && (i + 1 === windowStr.length || /\s/.test(windowStr[i + 1]))) {
+            cut = i + 1; break;
+          }
+        }
+        // Next prefer clause punctuation (, ; : —)
+        if (cut < 0) {
+          for (let i = windowStr.length - 1; i >= minCut; i--) {
+            if (/[,;:]/.test(windowStr[i]) && (i + 1 === windowStr.length || /\s/.test(windowStr[i + 1]))) {
+              cut = i + 1; break;
+            }
+          }
+        }
+        // Fallback: split on whitespace near maxChars
+        if (cut < 0) {
+          const sp = windowStr.lastIndexOf(' ');
+          cut = sp >= minCut ? sp : maxChars;
+        }
+        const chunk = rem.slice(0, cut).trim();
+        if (chunk) parts.push(chunk);
+        rem = rem.slice(cut).trim();
+      }
+      if (rem) parts.push(rem);
+      if (parts.length <= 1) { out.push({ start: c.start, end: c.end, text }); continue; }
+      const totalChars = parts.reduce((acc, p) => acc + p.length, 0) || 1;
+      const dur = Math.max(200, c.end - c.start);
+      let cursor = c.start;
+      parts.forEach((p, idx) => {
+        const segDur = idx === parts.length - 1 ? Math.max(100, c.end - cursor) : Math.max(150, Math.round(dur * (p.length / totalChars)));
+        const segEnd = idx === parts.length - 1 ? Math.max(cursor + 100, c.end) : Math.min(c.end, cursor + segDur);
+        out.push({ start: cursor, end: segEnd, text: p });
+        cursor = segEnd;
+      });
+    }
+    return out;
+  }
+
   function parseYouTubeJson3(input) {
     let data = input;
     if (typeof input === 'string') {
@@ -203,7 +255,7 @@
         merged[i].end = merged[i + 1].start;
       }
     }
-    return merged;
+    return splitLongCues(merged, 95);
   }
 
   function parseYouTubeXml(xml) {
@@ -245,7 +297,7 @@
         merged[i].end = merged[i + 1].start;
       }
     }
-    return merged;
+    return splitLongCues(merged, 95);
   }
 
   function parseSubtitles(text) {
@@ -945,7 +997,7 @@
 
   const api = {
     detectSite, extractYoutubeId, extractPrimeId,
-    parseClock, parseVTT, parseSRT, parseTTML, parseYouTubeJson3, parseYouTubeXml, parseSubtitles,
+    parseClock, parseVTT, parseSRT, parseTTML, parseYouTubeJson3, parseYouTubeXml, splitLongCues, parseSubtitles,
     applyOffset, decodeSubtitleBuffer, alignCues,
     isGzipBytes, isZipBytes, extractSubtitleFromZip, extractSubtitleFromBytes, stripSubtitleAds,
     parseTitleQuery, pickImdbSuggestion, normalizeStremioSubtitles, normalizeOpenSubtitlesRest, rankSubtitleCandidates,

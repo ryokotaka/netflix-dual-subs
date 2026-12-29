@@ -262,7 +262,8 @@
           cands.sort((a, b) => (a.kind === 'asr' ? 1 : 0) - (b.kind === 'asr' ? 1 : 0));
           const pick = cands[0];
           if (pick && typeof mp.setOption === 'function') {
-            mp.setOption('captions', 'track', pick);
+            // Clear any active YouTube auto-translation (e.g. Japanese) so English captions stream cleanly
+            mp.setOption('captions', 'track', { languageCode: pick.languageCode, vssId: pick.vssId, kind: pick.kind || '' });
             return true;
           }
         }

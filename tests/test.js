@@ -102,6 +102,17 @@ test('parseYouTubeJson3 handles manual and overlapping ASR captions cleanly', ()
     { start: 3200, end: 7200, text: 'was rewrite the scheduler.' },
     { start: 8000, end: 10500, text: "And it's way faster." },
   ]);
+
+  // Long multi-sentence ASR block gets cleanly split into concise sequential cues
+  const longSplit = N.splitLongCues([
+    { start: 1000, end: 9000, text: 'The business is making around five million dollars a year now. So we invited him back onto the channel to break down how it all started.' },
+  ], 95);
+  assert.equal(longSplit.length, 2);
+  assert.equal(longSplit[0].text, 'The business is making around five million dollars a year now.');
+  assert.equal(longSplit[1].text, 'So we invited him back onto the channel to break down how it all started.');
+  assert.equal(longSplit[0].start, 1000);
+  assert.equal(longSplit[0].end, longSplit[1].start);
+  assert.equal(longSplit[1].end, 9000);
 });
 
 test('parseYouTubeXml handles both legacy <text> (double-escaped) and modern srv3 <p t d>', () => {

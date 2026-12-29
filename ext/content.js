@@ -372,37 +372,104 @@
   }
   document.addEventListener('fullscreenchange', () => { mount(); syncSubViewport(); });
 
+  let ytControlsObs = null, ytControlsTarget = null;
+  function watchYouTubeControls() {
+    if (SITE !== 'youtube') return;
+    const mp = document.getElementById('movie_player');
+    if (!mp || mp === ytControlsTarget) return;
+    if (ytControlsObs) ytControlsObs.disconnect();
+    ytControlsTarget = mp;
+    ytControlsObs = new MutationObserver(() => syncSubViewport());
+    ytControlsObs.observe(mp, { attributes: true, attributeFilter: ['class'] });
+  }
+
+  function resetFloatingBtns() {
+    openBtn.style.top = ''; openBtn.style.right = ''; openBtn.style.display = '';
+    enPill.style.top = ''; enPill.style.right = ''; enPill.style.display = '';
+    root.classList.remove('nds-yt-idle');
+  }
+
   function syncSubViewport() {
     const v = video();
     const fs = !!document.fullscreenElement;
     root.classList.toggle('nds-yt-inline', SITE === 'youtube' && !fs);
+    if (SITE === 'youtube') watchYouTubeControls();
+
+    const mp = SITE === 'youtube' ? document.getElementById('movie_player') : null;
+    const ytAutohide = !!(mp && mp.classList.contains('ytp-autohide'));
+    const ytControlsUp = !!(mp && !ytAutohide);
+    const ytChromeEl = ytControlsUp ? mp.querySelector('.ytp-chrome-bottom') : null;
+    const ytChromeH = ytChromeEl ? Math.round(ytChromeEl.getBoundingClientRect().height) : 0;
+    const ytMinBottom = ytControlsUp ? Math.max(72, ytChromeH + 14) : 14;
+
     if (!v || SITE === 'netflix' || fs) {
       subWrap.style.left = '';
       subWrap.style.right = '';
-      subWrap.style.bottom = '';
       subWrap.style.display = '';
+      if (SITE === 'youtube' && fs && ytControlsUp) {
+        const pct = Math.max(0, Math.min(45, Number(S.settings.subPos) || 9));
+        subWrap.style.bottom = Math.max(ytMinBottom, Math.round(window.innerHeight * pct / 100)) + 'px';
+      } else {
+        subWrap.style.bottom = '';
+      }
+      resetFloatingBtns();
+      if (SITE === 'youtube' && fs) root.classList.toggle('nds-yt-idle', ytAutohide);
       return;
     }
-    const anchorEl = (SITE === 'youtube' && document.getElementById('movie_player')) || v;
+
+    const anchorEl = mp || v;
     const r = anchorEl.getBoundingClientRect();
     const coversViewport = r.width >= window.innerWidth * 0.88 && r.height >= window.innerHeight * 0.85;
     if (coversViewport) {
       subWrap.style.left = '';
       subWrap.style.right = '';
-      subWrap.style.bottom = '';
       subWrap.style.display = '';
+      if (SITE === 'youtube' && ytControlsUp) {
+        const pct = Math.max(0, Math.min(45, Number(S.settings.subPos) || 9));
+        subWrap.style.bottom = Math.max(ytMinBottom, Math.round(window.innerHeight * pct / 100)) + 'px';
+      } else {
+        subWrap.style.bottom = '';
+      }
+      resetFloatingBtns();
+      if (SITE === 'youtube') root.classList.toggle('nds-yt-idle', ytAutohide);
       return;
     }
-    if (r.width < 120 || r.height < 80 || r.bottom < 40 || r.top > window.innerHeight - 40) {
+
+    const offscreen = r.width < 120 || r.height < 80 || r.bottom < 40 || r.top > window.innerHeight - 40;
+    if (offscreen) {
       subWrap.style.display = 'none';
+      if (SITE === 'youtube') {
+        openBtn.style.display = 'none';
+        enPill.style.display = 'none';
+      }
       return;
     }
+
     const panelRight = S.settings.panel ? 280 : 0;
     const pct = Math.max(0, Math.min(45, Number(S.settings.subPos) || 9));
+    const liftFromVideoBottom = SITE === 'youtube'
+      ? Math.max(ytMinBottom, Math.round(r.height * pct / 100))
+      : Math.round(r.height * pct / 100);
     subWrap.style.display = '';
     subWrap.style.left = Math.max(0, Math.round(r.left)) + 'px';
     subWrap.style.right = Math.max(panelRight, Math.round(window.innerWidth - r.right)) + 'px';
-    subWrap.style.bottom = Math.max(8, Math.round(window.innerHeight - r.bottom + r.height * pct / 100)) + 'px';
+    subWrap.style.bottom = Math.max(8, Math.round(window.innerHeight - r.bottom + liftFromVideoBottom)) + 'px';
+
+    // On YouTube non-fullscreen watch pages, anchor floating [EN] and [字] inside the video
+    // player's top-right corner so they never overlap YouTube's right-hand recommendations rail.
+    if (SITE === 'youtube') {
+      const topY = Math.max(60, Math.round(r.top + 12));
+      const rightFromEdge = Math.max(12, Math.round(window.innerWidth - r.right + 12));
+      openBtn.style.display = '';
+      enPill.style.display = '';
+      openBtn.style.top = topY + 'px';
+      openBtn.style.right = rightFromEdge + 'px';
+      enPill.style.top = topY + 'px';
+      enPill.style.right = (rightFromEdge + 42) + 'px';
+      root.classList.toggle('nds-yt-idle', ytAutohide);
+    } else {
+      resetFloatingBtns();
+    }
   }
   window.addEventListener('resize', syncSubViewport, { passive: true });
   window.addEventListener('scroll', syncSubViewport, { passive: true });
@@ -410,9 +477,12 @@
   function applySettings() {
     const hasCues = (S.source === 'track' || S.source === 'external') && S.cues.length > 0;
     const enOn = S.settings.showEn !== false;
-    const hideNative = !!(S.settings.hideNetflix && (hasCues || (S.source === 'dom' && !enOn)));
-    document.documentElement.classList.toggle('nds-hide-nf', hideNative);
-    if (hideNative && SITE === 'prime') {
+    const wantHide = !!S.settings.hideNetflix;
+    const hardHide = wantHide && hasCues;
+    const domHide = wantHide && !hasCues && (S.source === 'dom' || (SITE === 'youtube' && !!S.ytTriggerSent[S.movieId]));
+    document.documentElement.classList.toggle('nds-hide-nf', hardHide);
+    document.documentElement.classList.toggle('nds-hide-nf-dom', domHide);
+    if ((hardHide || domHide) && SITE === 'prime') {
       const v = video();
       if (v && v.textTracks) {
         for (const t of v.textTracks) {
@@ -860,7 +930,9 @@
   setInterval(() => {
     const id = watchId();
     root.style.display = id ? '' : 'none';
-    if (!id) document.documentElement.classList.remove('nds-panel-open');
+    if (!id) {
+      document.documentElement.classList.remove('nds-panel-open', 'nds-hide-nf', 'nds-hide-nf-dom');
+    }
     document.documentElement.classList.toggle('nds-active', !!id);
     if (!id) return;
     mount();
@@ -1131,6 +1203,7 @@
         // trigger YouTube's own player to fetch English captions so our read-only observer catches it.
         if (SITE === 'youtube' && !S.ytTriggerSent[id]) {
           S.ytTriggerSent[id] = true;
+          applySettings(); // hide YouTube's native caption & "Click for settings" toast before triggering CC
           window.postMessage({ __nds: 'yt_trigger_captions', lang: 'en' }, '*');
           setStatus(L('YouTubeから英語字幕を取得中…', 'Fetching English captions from YouTube…'));
           return;
@@ -1203,19 +1276,47 @@
     if (!useOfficial) startTranslationPump();
   }
 
+  // Read only spoken caption segments on YouTube (excludes .ytp-caption-window-top "Click for settings" banner)
+  const YT_UI_NOISE_RE = /(?:click for settings|auto-generated|^japanese$|^english$|^日本語$|^英語$)/i;
+  function readYouTubeDomCaption() {
+    const segs = document.querySelectorAll('#ytp-caption-window-container .caption-window:not(.ytp-caption-window-top) .ytp-caption-segment, .ytp-caption-window-container .caption-window:not(.ytp-caption-window-top) .ytp-caption-segment');
+    if (!segs.length) return '';
+    const parts = [];
+    for (const s of segs) {
+      const t = N.cleanText(s.innerHTML);
+      if (!t || YT_UI_NOISE_RE.test(t)) continue;
+      parts.push(t);
+    }
+    return spoken(parts.join(' ').replace(/\s+/g, ' ').trim());
+  }
+
   // Fallback: read the lines the player itself renders (Netflix / YouTube DOM captions)
   function startDomMode() {
     S.source = 'dom'; S.jaSource = (S.settings.jaMode === 'literal' && S.ai && aiLiteralOk()) ? 'literal' : 'machine';
+    applySettings(); // hide native YouTube/Netflix captions visually (opacity:0) so they never double-render behind ours
     setStatus(SITE === 'youtube'
       ? L('簡易モード：YouTubeの字幕(CC)を英語にしてください（または📄から.srtを読み込み）', 'Simple mode: turn on English CC on YouTube (or load an .srt via 📄)')
       : L('簡易モード：Netflixの字幕を英語にしてください（一覧は再生に合わせて増えます）', "Simple mode: set Netflix's subtitles to English (the list grows as it plays)"));
     startTranslationPump();
     checkPendingSeek(S.movieId);
-    let last = '';
+    let last = '', switchedYtLang = false;
     const obs = new MutationObserver(() => {
       if (S.source !== 'dom') { obs.disconnect(); return; }
-      const box = SITE === 'youtube' ? $('.ytp-caption-window-container') : $('.player-timedtext');
-      const text = box ? spoken(N.cleanText(box.innerHTML)) : '';
+      let text = '';
+      if (SITE === 'youtube') {
+        text = readYouTubeDomCaption();
+        // If YouTube CC is currently set to Japanese auto-translate (no English words), switch it to English instead of scraping Japanese
+        if (text && !/[A-Za-z]{2,}/.test(text)) {
+          if (!switchedYtLang) {
+            switchedYtLang = true;
+            window.postMessage({ __nds: 'yt_trigger_captions', lang: 'en' }, '*');
+          }
+          return;
+        }
+      } else {
+        const box = $('.player-timedtext');
+        text = box ? spoken(N.cleanText(box.innerHTML)) : '';
+      }
       if (!text || text === last) return;
       last = text;
       const t = nowMs();
@@ -1223,7 +1324,7 @@
       if (prev && prev.end > t) prev.end = t;
       S.cues.push({ rawStart: t, rawEnd: t + 4000, start: t, end: t + 4000, en: text, ja: '', jaLit: '', jaMt: '', jaNf: '' });
       S.cues.sort((a, b) => a.start - b.start);
-      renderList(); S.idx = -1; pumpTranslations();
+      renderList(); syncActiveRow(); pumpTranslations();
     });
     obs.observe(document.body, { subtree: true, childList: true, characterData: true });
   }

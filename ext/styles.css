@@ -1,12 +1,37 @@
 :root { --nds-panel-w: 280px; } /* side panel width (also used by the subtitle and the opt-in video shrink) */
-/* Hide native platform captions when our dual subtitles are active */
+/* Hide native platform captions completely when our track/external dual subtitles are active */
 html.nds-hide-nf .player-timedtext,
+html.nds-hide-nf #ytp-caption-window-container,
 html.nds-hide-nf .ytp-caption-window-container,
+html.nds-hide-nf .ytp-caption-window-container .caption-window,
+html.nds-hide-nf .ytp-caption-window-top,
+html.nds-hide-nf .ytp-caption-window-bottom,
+html.nds-hide-nf .ytp-caption-window-rollup,
 html.nds-hide-nf .atvwebplayersdk-captions-overlay,
 html.nds-hide-nf .atvwebplayersdk-captions-text,
 html.nds-hide-nf [class*="atvwebplayersdk-captions"],
 html.nds-hide-nf .f35bt6a,
-html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none !important; }
+html.nds-hide-nf .persistentPanel {
+  display: none !important;
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+/* DOM-capture fallback mode: keep native caption DOM alive for MutationObserver while hiding 100% visually,
+   and completely hide YouTube's "Japanese / Click for settings" toast banner (.ytp-caption-window-top) */
+html.nds-hide-nf-dom .player-timedtext,
+html.nds-hide-nf-dom #ytp-caption-window-container,
+html.nds-hide-nf-dom .ytp-caption-window-container,
+html.nds-hide-nf-dom .ytp-caption-window-container .caption-window,
+html.nds-hide-nf-dom .ytp-caption-window-bottom,
+html.nds-hide-nf-dom .ytp-caption-window-rollup {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+html.nds-hide-nf-dom .ytp-caption-window-top {
+  display: none !important;
+}
 
 #nds-root {
   /* soft sage-green theme: a dark green-grey base (it sits over video), a muted mint accent,
@@ -121,27 +146,35 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
 #nds-root.nds-prime #nds-panel { bottom: 112px; background: #111715; box-shadow: -6px 0 24px rgba(0,0,0,.7); }
 #nds-root.nds-panel-on #nds-panel { display: flex; }
 #nds-open {
-  position: fixed; top: 14px; right: 14px; z-index: 2147483641; width: 36px; height: 36px;
+  position: fixed; top: 14px; right: 14px; z-index: 2147483641; width: 34px; height: 34px;
   box-sizing: border-box; margin: 0; padding: 0; line-height: 1;
   display: inline-flex; align-items: center; justify-content: center;
-  border-radius: 50%; border: 0; background: var(--nds-accent); color: var(--nds-accent-ink) !important; font-weight: 700; opacity: .9;
+  border-radius: 50%; border: 0; background: var(--nds-accent); color: var(--nds-accent-ink) !important; font-weight: 700; opacity: .88;
+  transition: opacity .15s, background .15s;
 }
-/* Floating on-player 1-click EN toggle pill (visible when panel is closed / fullscreen) */
+#nds-open:hover { opacity: 1; }
+/* Floating on-player 1-click EN toggle pill (anchored inside video frame when panel is closed) */
 #nds-en-pill {
-  position: fixed; top: 14px; right: 58px; z-index: 2147483641; height: 36px; padding: 0 11px;
+  position: fixed; top: 14px; right: 56px; z-index: 2147483641; height: 34px; padding: 0 11px;
   box-sizing: border-box; margin: 0; line-height: 1;
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: 99px; border: 1px solid rgba(147, 209, 182, 0.55);
-  background: rgba(17, 23, 21, 0.78); color: var(--nds-accent) !important;
-  font-size: 12px; font-weight: 700; letter-spacing: .04em; opacity: .55;
+  background: rgba(17, 23, 21, 0.82); color: var(--nds-accent) !important;
+  font-size: 12px; font-weight: 700; letter-spacing: .04em; opacity: .72;
   transition: opacity .15s, background .15s, color .15s, border-color .15s;
 }
+#nds-root.nds-yt-idle #nds-open,
+#nds-root.nds-yt-idle #nds-en-pill { opacity: .28; }
+#nds-root.nds-yt-idle #nds-open:hover,
+#nds-root.nds-yt-idle #nds-en-pill:hover { opacity: 1; }
 #nds-en-pill:hover { opacity: 1; background: var(--nds-bg); }
 #nds-en-pill.off {
-  opacity: .72; color: var(--nds-dim) !important; border-color: rgba(214, 240, 226, 0.25);
+  opacity: .78; color: var(--nds-dim) !important; border-color: rgba(214, 240, 226, 0.25);
   text-decoration: line-through;
 }
-#nds-en-pill.off:hover { opacity: 1; }
+#nds-root.nds-yt-idle #nds-en-pill.off { opacity: .34; }
+#nds-en-pill.off:hover,
+#nds-root.nds-yt-idle #nds-en-pill.off:hover { opacity: 1; }
 #nds-root.nds-panel-on #nds-open,
 #nds-root.nds-panel-on #nds-en-pill { display: none; }
 .nds-head { display: flex; align-items: center; gap: 2px; padding: 8px 6px; border-bottom: 1px solid var(--nds-line); }
