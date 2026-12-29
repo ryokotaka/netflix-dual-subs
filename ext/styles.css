@@ -4,6 +4,8 @@ html.nds-hide-nf .player-timedtext,
 html.nds-hide-nf .ytp-caption-window-container,
 html.nds-hide-nf .atvwebplayersdk-captions-overlay,
 html.nds-hide-nf .atvwebplayersdk-captions-text,
+html.nds-hide-nf [class*="atvwebplayersdk-captions"],
+html.nds-hide-nf .f35bt6a,
 html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none !important; }
 
 #nds-root {
@@ -27,7 +29,7 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
 
 /* ---- bottom dual subtitles ---- */
 #nds-sub {
-  position: fixed; left: 0; right: 0; bottom: var(--nds-sub-bottom, 9vh); z-index: 2147483000;
+  position: fixed; left: 0; right: 0; bottom: var(--nds-sub-bottom, 9vh); z-index: 2147483639;
   display: flex; flex-direction: column; align-items: center;
   pointer-events: none; text-align: center; padding: 0 4vw;
   transition: opacity .25s, right .2s;
@@ -72,8 +74,8 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
 #nds-root.nds-ja-blur .nds-row:hover .nds-rja { filter: none; }
 /* Japanese -> English prediction mode (EN hidden): keep layout steady (zero jump on .nds-ja),
    prevent invisible word hovers, blur sidebar English until hovered/peeked, and unblur sidebar Japanese */
-#nds-root.nds-noen .nds-en { visibility: hidden; opacity: 0; pointer-events: none; }
-#nds-root.nds-noen .nds-en .nds-w { pointer-events: none; }
+#nds-root.nds-noen .nds-en { visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }
+#nds-root.nds-noen .nds-en .nds-w { pointer-events: none !important; }
 #nds-root.nds-noen .nds-ren { filter: blur(6px); transition: filter .15s; user-select: none; }
 #nds-root.nds-noen .nds-row:hover .nds-ren,
 #nds-root.nds-noen .nds-row.nds-peek .nds-ren { filter: none; user-select: auto; }
@@ -119,12 +121,16 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
 #nds-root.nds-prime #nds-panel { bottom: 112px; background: #111715; box-shadow: -6px 0 24px rgba(0,0,0,.7); }
 #nds-root.nds-panel-on #nds-panel { display: flex; }
 #nds-open {
-  position: fixed; top: 14px; right: 14px; z-index: 2147483640; width: 36px; height: 36px;
+  position: fixed; top: 14px; right: 14px; z-index: 2147483641; width: 36px; height: 36px;
+  box-sizing: border-box; margin: 0; padding: 0; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
   border-radius: 50%; border: 0; background: var(--nds-accent); color: var(--nds-accent-ink) !important; font-weight: 700; opacity: .9;
 }
 /* Floating on-player 1-click EN toggle pill (visible when panel is closed / fullscreen) */
 #nds-en-pill {
-  position: fixed; top: 14px; right: 58px; z-index: 2147483640; height: 36px; padding: 0 11px;
+  position: fixed; top: 14px; right: 58px; z-index: 2147483641; height: 36px; padding: 0 11px;
+  box-sizing: border-box; margin: 0; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
   border-radius: 99px; border: 1px solid rgba(147, 209, 182, 0.55);
   background: rgba(17, 23, 21, 0.78); color: var(--nds-accent) !important;
   font-size: 12px; font-weight: 700; letter-spacing: .04em; opacity: .55;
@@ -250,7 +256,7 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
 .nds-del { position: absolute; right: 8px; top: 8px; background: none; border: 0; color: var(--nds-dim) !important; }
 .nds-empty { padding: 20px 14px; color: var(--nds-dim); }
 .nds-flash {
-  position: fixed; top: 20%; left: 50%; transform: translateX(-50%); z-index: 2147483003;
+  position: fixed; top: 20%; left: 50%; transform: translateX(-50%); z-index: 2147483644;
   background: var(--nds-bg); padding: 10px 18px; border-radius: 8px; font-size: 16px;
 }
 /* J: reveal the current line's Japanese (side list and under the video) */

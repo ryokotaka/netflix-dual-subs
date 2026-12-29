@@ -68,7 +68,12 @@
 
   // ---------- storage & messaging ----------
   const alive = () => { try { return !!chrome.runtime.id; } catch (e) { return false; } };
-  const orphaned = () => { setStatus(L('拡張機能が更新されました。ページを再読み込みしてください', 'The extension was updated. Reload the page.')); return false; };
+  const orphaned = () => {
+    const msg = L('拡張機能が更新されました。ページを再読み込みしてください', 'The extension was updated. Reload the page.');
+    setStatus(msg);
+    try { flash(msg); } catch (e) { /* root not ready */ }
+    return false;
+  };
   const saveSettings = () => alive() ? chrome.storage.local.set({ nds_settings: S.settings }) : orphaned();
   const saveSaved = () => { refreshSavedWords(); return alive() ? chrome.storage.local.set({ nds_saved: S.saved }) : orphaned(); };
   const sendBg = msg => !alive() ? (orphaned(), Promise.reject(new Error('extension reloaded'))) : new Promise((res, rej) => {
@@ -169,6 +174,7 @@
     return false;
   }
 
+  let lastPrimePath = location.pathname;
   function watchId() {
     if (SITE === 'netflix') {
       const m = location.pathname.match(/\/watch\/(\d+)/);
@@ -179,10 +185,14 @@
       return vid ? 'yt:' + vid : null;
     }
     if (SITE === 'prime') {
+      if (location.pathname !== lastPrimePath) {
+        lastPrimePath = location.pathname;
+        S.primeMeta = { movieId: '', title: '' };
+      }
       if (!isPrimePlayerActive()) return null;
-      if (S.primeMeta.movieId) return S.primeMeta.movieId;
       const pid = N.extractPrimeId(location.href);
       if (pid) return 'pv:' + pid;
+      if (S.primeMeta.movieId) return S.primeMeta.movieId;
       const t = readTitle();
       return t ? 'pv:' + N.fnv1a(t) : 'pv:player';
     }
@@ -400,7 +410,16 @@
   function applySettings() {
     const hasCues = (S.source === 'track' || S.source === 'external') && S.cues.length > 0;
     const enOn = S.settings.showEn !== false;
-    document.documentElement.classList.toggle('nds-hide-nf', !!(S.settings.hideNetflix && hasCues));
+    const hideNative = !!(S.settings.hideNetflix && (hasCues || (S.source === 'dom' && !enOn)));
+    document.documentElement.classList.toggle('nds-hide-nf', hideNative);
+    if (hideNative && SITE === 'prime') {
+      const v = video();
+      if (v && v.textTracks) {
+        for (const t of v.textTracks) {
+          if (t.mode === 'showing') t.mode = 'hidden';
+        }
+      }
+    }
     root.classList.toggle('nds-noen', !enOn);
     root.classList.toggle('nds-noja', !S.settings.showJa);
     root.classList.toggle('nds-ja-bottom', !!S.settings.jaBottom);
@@ -504,8 +523,14 @@
     if (!quizBox.hidden) nextQuiz();
     if (!histBox.hidden) renderHistory();
   });
-  // stop player from treating clicks/keys inside our UI as player input
-  for (const ev of ['click', 'mousedown', 'mouseup', 'dblclick', 'wheel']) {
+  // Prevent toolbar buttons from stealing keyboard focus (so Space still controls video play/pause)
+  for (const b of [enBtn, enPill, openBtn, $('.nds-extbtn', root), $('.nds-gear', root), $('.nds-close', root)]) {
+    if (!b) continue;
+    b.addEventListener('mousedown', e => e.preventDefault());
+    b.addEventListener('pointerdown', e => e.preventDefault());
+  }
+  // stop player from treating clicks/pointer events inside our UI as player input
+  for (const ev of ['click', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'dblclick', 'wheel']) {
     panel.addEventListener(ev, e => e.stopPropagation());
     pop.addEventListener(ev, e => e.stopPropagation());
     subWrap.addEventListener(ev, e => e.stopPropagation());
@@ -574,6 +599,15 @@
     }
   }
 
+  function syncActiveRow() {
+    S.idx = S.cues.length ? currentIndex(nowMs()) : -1;
+    renderSub();
+    list.querySelectorAll('.nds-row.on').forEach(r => r.classList.remove('on'));
+    const row = S.idx >= 0 && list.querySelector(`.nds-row[data-k="${S.idx}"]`);
+    if (row) row.classList.add('on');
+    scrollToActive(true);
+  }
+
   function loadExternalText(name, text, offsetMs = 0, persist = true) {
     const parsed = N.stripSubtitleAds(N.parseSubtitles(text));
     const cleaned = parsed.map(c => ({
@@ -589,7 +623,7 @@
     S.cues = N.applyOffset(cleaned, S.offsetMs);
     S.source = 'external';
     S.hasOfficialJa = false;
-    S.idx = -1;
+    S.idx = currentIndex(nowMs());
     S.hold = null;
     S.pausedAt = -1;
     setStatus('');
@@ -866,7 +900,9 @@
       scrollToActive(false);
       pumpTranslations();
     }
-    root.classList.toggle('nds-gap', S.idx >= 0 && t > S.cues[S.idx].end + 800);
+    // Keep the most recent line visible a bit longer when paused so toggling EN to check your answer works even if paused slightly late
+    const gapGrace = v.paused ? 4000 : 800;
+    root.classList.toggle('nds-gap', S.idx >= 0 && t > S.cues[S.idx].end + gapGrace);
   }, 100);
 
   // ---------- loading subtitles (Netflix, YouTube, Prime Video) ----------
@@ -1163,7 +1199,7 @@
       else if (S.jaSource === 'literal') c.ja = c.jaLit || c.jaMt || '';
       else c.ja = c.jaMt || c.jaLit || '';
     });
-    S.idx = -1; renderList(); renderSub();
+    renderList(); syncActiveRow();
     if (!useOfficial) startTranslationPump();
   }
 
@@ -1303,10 +1339,16 @@
     }
   }
 
+  let pendingPumpFocus = null;
   async function pumpTranslations(focusIdx) {
-    if (S.translating || (S.jaSource !== 'literal' && S.jaSource !== 'machine')) return;
+    if (S.translating) {
+      pendingPumpFocus = typeof focusIdx === 'number' ? focusIdx : Math.max(0, S.idx);
+      return;
+    }
+    if (S.jaSource !== 'literal' && S.jaSource !== 'machine') return;
     if (S.jaSource === 'machine' && !googleOk() && !S.translator && SITE !== 'youtube') return;
     S.translating = true;
+    pendingPumpFocus = null;
     const cues = S.cues;
     const modeAtStart = S.jaSource;
     const isAiLit = modeAtStart === 'literal' && !!S.ai && aiLiteralOk();
@@ -1388,12 +1430,16 @@
           }
         });
         writeCache(toCache);
-        if (isAiLit && !usedAi) break; // fell back after AI failure
+        if (isAiLit && !usedAi) { S.jaSource = 'machine'; stale = true; break; } // continue smoothly in fast MT mode
         focusIdx = undefined;
       }
     } catch (e) { console.warn('[NDS] translate', e); }
     S.translating = false;
-    if (stale) pumpTranslations();
+    if (stale || pendingPumpFocus !== null) {
+      const nextFocus = pendingPumpFocus;
+      pendingPumpFocus = null;
+      pumpTranslations(nextFocus !== null ? nextFocus : undefined);
+    }
   }
 
   // ---------- hover dictionary ----------

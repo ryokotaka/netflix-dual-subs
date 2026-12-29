@@ -325,6 +325,29 @@ try {
   const subBottom = await js(`document.querySelector('#nds-root').style.getPropertyValue('--nds-sub-bottom')`);
   assert.equal(subBottom, '16vh');
   console.log('✓ External .srt drag-and-drop, timing offset, opaque backdrop, and vertical position slider');
+
+  // Regression test: loading a long subtitle file while PAUSED mid-movie must immediately
+  // translate the current cue (e.g. cue #60) instead of starting from cue #0 and stalling!
+  await js(`(() => {
+    const v = document.querySelector('video');
+    v.pause();
+    window.__setT(301); // cue #60 starts at 300s (00:05:00)
+    const lines = [];
+    for (let i = 0; i < 80; i++) {
+      const s = i * 5;
+      const fmt = sec => {
+        const m = Math.floor(sec / 60), r = sec % 60;
+        return '00:' + String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0') + ',000';
+      };
+      lines.push((i + 1) + '\\n' + fmt(s) + ' --> ' + fmt(s + 4) + '\\nMid-movie line number ' + i + '.');
+    }
+    const dt = new DataTransfer();
+    dt.items.add(new File([lines.join('\\n\\n')], 'mid-movie.srt', { type: 'text/plain' }));
+    window.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  })()`);
+  await until(`/Mid-movie line number 60/.test(document.querySelector('#nds-sub .nds-en').textContent)`, 'mid-movie paused EN cue #60');
+  await until(`/直訳:Mid-movie line number 60/.test(document.querySelector('#nds-sub .nds-ja').textContent)`, 'mid-movie paused JA cue #60');
+  console.log('✓ Mid-movie paused subtitle load immediately translates current cue');
 } finally {
   ws.close(); chrome.kill(); server.close();
   setTimeout(() => fs.rmSync(profile, { recursive: true, force: true }), 500);

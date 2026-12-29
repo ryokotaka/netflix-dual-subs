@@ -29,6 +29,31 @@
     });
   }
 
+  function urlOfFetchArg(arg) {
+    if (typeof arg === 'string') return arg;
+    if (arg && typeof arg.url === 'string') return arg.url;
+    if (arg && typeof arg.href === 'string') return arg.href;
+    return '';
+  }
+
+  // Safely read XHR response text across all responseType values (YouTube & Prime Video
+  // frequently use responseType = 'arraybuffer' or 'json' for subtitle tracks).
+  function readXhrText(xhr, cb) {
+    try {
+      const rt = xhr.responseType || '';
+      if (rt === '' || rt === 'text') {
+        if (typeof xhr.responseText === 'string' && xhr.responseText) cb(xhr.responseText);
+      } else if (rt === 'arraybuffer' && xhr.response) {
+        const text = new TextDecoder('utf-8').decode(new Uint8Array(xhr.response));
+        if (text) cb(text);
+      } else if (rt === 'json' && xhr.response != null) {
+        cb(JSON.stringify(xhr.response));
+      } else if (rt === 'blob' && xhr.response && typeof xhr.response.text === 'function') {
+        xhr.response.text().then(t => { if (t) cb(t); }).catch(() => {});
+      }
+    } catch (e) { /* ignore */ }
+  }
+
   function findActiveVideo(selectors) {
     for (const sel of selectors) {
       const els = document.querySelectorAll(sel);
@@ -126,6 +151,7 @@
       } catch (e) { return url; }
     }
 
+    const recentTimedtext = [];
     function emitTimedtext(url, body) {
       if (!body || !body.trim()) return;
       try {
@@ -134,7 +160,10 @@
         const lang = u.searchParams.get('lang') || '';
         const kind = u.searchParams.get('kind') || '';
         const tlang = u.searchParams.get('tlang') || '';
-        window.postMessage({ __nds: 'yt_timedtext', videoId, movieId: videoId ? 'yt:' + videoId : '', url: u.toString(), lang, kind, tlang, body }, '*');
+        const msg = { __nds: 'yt_timedtext', videoId, movieId: videoId ? 'yt:' + videoId : '', url: u.toString(), lang, kind, tlang, body };
+        recentTimedtext.push(msg);
+        if (recentTimedtext.length > 10) recentTimedtext.shift();
+        window.postMessage(msg, '*');
       } catch (e) { /* ignore */ }
     }
 
@@ -142,7 +171,7 @@
     const origFetch = window.fetch;
     if (typeof origFetch === 'function') {
       window.fetch = function (...args) {
-        const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+        const url = urlOfFetchArg(args[0]);
         const p = origFetch.apply(this, args);
         if (url && url.includes('/api/timedtext')) {
           p.then(r => { if (r && r.ok) r.clone().text().then(body => emitTimedtext(url, body)).catch(() => {}); }).catch(() => {});
@@ -159,12 +188,11 @@
     };
     XMLHttpRequest.prototype.send = function (...args) {
       if (this.__ndsUrl && this.__ndsUrl.includes('/api/timedtext')) {
+        const reqUrl = this.__ndsUrl;
         this.addEventListener('load', () => {
-          try {
-            if (this.status >= 200 && this.status < 300 && typeof this.responseText === 'string') {
-              emitTimedtext(this.__ndsUrl, this.responseText);
-            }
-          } catch (e) { /* ignore */ }
+          if (this.status >= 200 && this.status < 300) {
+            readXhrText(this, body => emitTimedtext(reqUrl, body));
+          }
         });
       }
       return origSend.apply(this, args);
@@ -223,22 +251,70 @@
     // Gently ask YouTube's player to load an English caption track when direct timedtext
     // fetch returns empty (so YouTube fetches timedtext with its own POToken and our
     // read-only observer catches it while native captions stay hidden via CSS).
-    window.addEventListener('message', ev => {
+    function selectYtCaptionTrack(pref) {
+      const mp = document.getElementById('movie_player');
+      if (!mp) return false;
+      try {
+        if (typeof mp.loadModule === 'function') mp.loadModule('captions');
+        const list = typeof mp.getOption === 'function' ? mp.getOption('captions', 'tracklist') : null;
+        if (Array.isArray(list) && list.length) {
+          const cands = list.filter(t => String(t.languageCode || '').toLowerCase().startsWith(pref));
+          cands.sort((a, b) => (a.kind === 'asr' ? 1 : 0) - (b.kind === 'asr' ? 1 : 0));
+          const pick = cands[0];
+          if (pick && typeof mp.setOption === 'function') {
+            mp.setOption('captions', 'track', pick);
+            return true;
+          }
+        }
+      } catch (e) { /* ignore */ }
+      return false;
+    }
+
+    async function fetchPerfTimedtext(vid, pref) {
+      try {
+        const entries = performance.getEntriesByType('resource')
+          .map(e => e.name)
+          .filter(u => u && u.includes('/api/timedtext') && (!vid || u.includes('v=' + vid)));
+        // Prioritize URLs that carry YouTube's POToken (pot=) and are newest
+        entries.sort((a, b) => (b.includes('pot=') ? 1 : 0) - (a.includes('pot=') ? 1 : 0));
+        const ordered = entries.filter(u => u.includes('pot=')).reverse()
+          .concat(entries.filter(u => !u.includes('pot=')).reverse());
+        for (const url of ordered) {
+          const u = new URL(url, location.origin);
+          if (u.searchParams.get('tlang')) continue;
+          const lg = (u.searchParams.get('lang') || '').toLowerCase();
+          if (pref && lg && !lg.startsWith(pref)) continue;
+          const r = await origFetch.call(window, url, { credentials: 'same-origin' });
+          if (r && r.ok) {
+            const text = await r.text();
+            if (text && text.trim()) { emitTimedtext(url, text); return true; }
+          }
+        }
+      } catch (e) { /* ignore */ }
+      return false;
+    }
+
+    window.addEventListener('message', async ev => {
       if (ev.source !== window || !ev.data) return;
       if (ev.data.__nds === 'yt_trigger_captions') {
-        const mp = document.getElementById('movie_player');
-        if (!mp) return;
-        try {
-          if (typeof mp.loadModule === 'function') mp.loadModule('captions');
-          const list = typeof mp.getOption === 'function' ? mp.getOption('captions', 'tracklist') : null;
-          if (Array.isArray(list) && list.length) {
-            const pref = ev.data.lang || 'en';
-            const cands = list.filter(t => String(t.languageCode || '').toLowerCase().startsWith(pref));
-            cands.sort((a, b) => (a.kind === 'asr' ? 1 : 0) - (b.kind === 'asr' ? 1 : 0));
-            const pick = cands[0];
-            if (pick && typeof mp.setOption === 'function') mp.setOption('captions', 'track', pick);
-          }
-        } catch (e) { /* ignore */ }
+        const pref = (ev.data.lang || 'en').toLowerCase();
+        const vid = ytVideoId() || '';
+        // 1) Replay any already-captured timedtext body for this video
+        const hit = recentTimedtext.slice().reverse().find(x => (!vid || x.videoId === vid) && (!x.tlang) && x.lang.toLowerCase().startsWith(pref));
+        if (hit) { window.postMessage(hit, '*'); return; }
+        // 2) Re-fetch any timedtext URL (already carrying POToken) from PerformanceResourceTiming
+        if (await fetchPerfTimedtext(vid, pref)) return;
+        // 3) Activate captions on #movie_player so YouTube fetches timedtext with its own POToken
+        const btn = document.querySelector('.ytp-subtitles-button');
+        if (btn && btn.getAttribute('aria-pressed') === 'false') {
+          try { btn.click(); } catch (e) { /* ignore */ }
+        }
+        if (!selectYtCaptionTrack(pref)) {
+          setTimeout(() => selectYtCaptionTrack(pref), 450);
+          setTimeout(() => { if (!selectYtCaptionTrack(pref)) fetchPerfTimedtext(vid, pref); }, 1100);
+        } else {
+          setTimeout(() => fetchPerfTimedtext(vid, pref), 900);
+        }
       }
       if (ev.data.__nds === 'seek') {
         const sec = Math.max(0, (ev.data.ms || 0) / 1000);
@@ -304,7 +380,7 @@
     const origFetch = window.fetch;
     if (typeof origFetch === 'function') {
       window.fetch = function (...args) {
-        const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+        const url = urlOfFetchArg(args[0]);
         const p = origFetch.apply(this, args);
         if (url && PLAYBACK_RE.test(url)) {
           p.then(r => { if (r && r.ok) r.clone().json().then(extractPrimeTracks).catch(() => {}); }).catch(() => {});
@@ -325,11 +401,15 @@
       const url = this.__ndsUrl || '';
       if (PLAYBACK_RE.test(url)) {
         this.addEventListener('load', () => {
-          try { if (this.status >= 200 && this.status < 300) extractPrimeTracks(JSON.parse(this.responseText)); } catch (e) { /* ignore */ }
+          if (this.status >= 200 && this.status < 300) {
+            readXhrText(this, text => { try { extractPrimeTracks(JSON.parse(text)); } catch (e) { /* ignore */ } });
+          }
         });
       } else if (SUB_URL_RE.test(url)) {
         this.addEventListener('load', () => {
-          try { if (this.status >= 200 && this.status < 300 && typeof this.responseText === 'string') maybeEmitSubBody(url, this.responseText); } catch (e) { /* ignore */ }
+          if (this.status >= 200 && this.status < 300) {
+            readXhrText(this, text => maybeEmitSubBody(url, text));
+          }
         });
       }
       return origSend.apply(this, args);
