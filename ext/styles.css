@@ -1,4 +1,20 @@
 :root { --nds-panel-w: 280px; } /* side panel width (also used by the subtitle and the opt-in video shrink) */
+/* Unconditionally move YouTube native captions + "Click for settings" offscreen & invisible
+   whenever our extension is active on a YouTube watch page — guarantees ZERO overlap even if
+   YouTube sets inline opacity:1 or before tracks finish loading */
+html.nds-yt-hide-native #ytp-caption-window-container,
+html.nds-yt-hide-native .ytp-caption-window-container,
+html.nds-yt-hide-native #movie_player .caption-window,
+html.nds-yt-hide-native #movie_player .ytp-caption-window-top,
+html.nds-yt-hide-native #movie_player .ytp-caption-window-bottom,
+html.nds-yt-hide-native #movie_player .ytp-caption-window-rollup {
+  position: fixed !important;
+  left: -99999px !important;
+  top: -99999px !important;
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
 /* Hide native platform captions completely when our track/external dual subtitles are active */
 html.nds-hide-nf .player-timedtext,
 html.nds-hide-nf #ytp-caption-window-container,
@@ -66,8 +82,8 @@ html.nds-hide-nf-dom .ytp-caption-window-top {
   max-width: 100%; border-radius: 8px; transition: background .15s, padding .15s;
 }
 #nds-root.nds-bg-semi .nds-sub-box {
-  background: rgba(10, 14, 12, 0.78);
-  padding: 8px 18px;
+  background: rgba(12, 16, 14, 0.84);
+  padding: 7px 18px;
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.55);
 }
 /* Opaque solid black backdrop: cleanly covers burned-in theatrical Japanese subtitles on Prime Video JP */
@@ -97,9 +113,11 @@ html.nds-hide-nf-dom .ytp-caption-window-top {
 /* try the English first; hover a row to check the Japanese */
 #nds-root.nds-ja-blur .nds-rja { filter: blur(5px); transition: filter .15s; }
 #nds-root.nds-ja-blur .nds-row:hover .nds-rja { filter: none; }
-/* Japanese -> English prediction mode (EN hidden): keep layout steady (zero jump on .nds-ja),
-   prevent invisible word hovers, blur sidebar English until hovered/peeked, and unblur sidebar Japanese */
+/* Japanese -> English prediction mode (EN hidden): keep .nds-ja pinned at exact same bottom
+   position (zero jump), collapse empty pill space in semi/none mode while keeping full box height
+   in opaque mode (for Prime Video burned-in cover), blur sidebar English until hovered/peeked */
 #nds-root.nds-noen .nds-en { visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }
+#nds-root.nds-noen:not(.nds-bg-opaque) .nds-en { display: none !important; }
 #nds-root.nds-noen .nds-en .nds-w { pointer-events: none !important; }
 #nds-root.nds-noen .nds-ren { filter: blur(6px); transition: filter .15s; user-select: none; }
 #nds-root.nds-noen .nds-row:hover .nds-ren,
@@ -149,30 +167,33 @@ html.nds-hide-nf-dom .ytp-caption-window-top {
   position: fixed; top: 14px; right: 14px; z-index: 2147483641; width: 34px; height: 34px;
   box-sizing: border-box; margin: 0; padding: 0; line-height: 1;
   display: inline-flex; align-items: center; justify-content: center;
-  border-radius: 50%; border: 0; background: var(--nds-accent); color: var(--nds-accent-ink) !important; font-weight: 700; opacity: .88;
+  border-radius: 50%; border: 1.5px solid rgba(15, 18, 24, 0.85);
+  background: var(--nds-accent); color: var(--nds-accent-ink) !important; font-weight: 700; opacity: .94;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
   transition: opacity .15s, background .15s;
 }
 #nds-open:hover { opacity: 1; }
-/* Floating on-player 1-click EN toggle pill (anchored inside video frame when panel is closed) */
+/* Floating on-player 1-click EN toggle pill (high-contrast dark pill readable over white & dark video frames) */
 #nds-en-pill {
-  position: fixed; top: 14px; right: 56px; z-index: 2147483641; height: 34px; padding: 0 11px;
-  box-sizing: border-box; margin: 0; line-height: 1;
+  position: fixed; top: 14px; right: 56px; z-index: 2147483641; height: 34px; padding: 0 12px;
+  box-sizing: border-box; margin: 0; line-height: 1; white-space: nowrap;
   display: inline-flex; align-items: center; justify-content: center;
-  border-radius: 99px; border: 1px solid rgba(147, 209, 182, 0.55);
-  background: rgba(17, 23, 21, 0.82); color: var(--nds-accent) !important;
-  font-size: 12px; font-weight: 700; letter-spacing: .04em; opacity: .72;
+  border-radius: 99px; border: 1.5px solid rgba(147, 209, 182, 0.78);
+  background: rgba(15, 18, 24, 0.88); color: var(--nds-accent) !important;
+  font-size: 12px; font-weight: 700; letter-spacing: .04em; opacity: .92;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
   transition: opacity .15s, background .15s, color .15s, border-color .15s;
 }
 #nds-root.nds-yt-idle #nds-open,
-#nds-root.nds-yt-idle #nds-en-pill { opacity: .28; }
+#nds-root.nds-yt-idle #nds-en-pill { opacity: .74; }
 #nds-root.nds-yt-idle #nds-open:hover,
 #nds-root.nds-yt-idle #nds-en-pill:hover { opacity: 1; }
-#nds-en-pill:hover { opacity: 1; background: var(--nds-bg); }
+#nds-en-pill:hover { opacity: 1; background: #111715; }
 #nds-en-pill.off {
-  opacity: .78; color: var(--nds-dim) !important; border-color: rgba(214, 240, 226, 0.25);
-  text-decoration: line-through;
+  opacity: .92; color: var(--nds-hl) !important; border-color: rgba(241, 226, 164, 0.65);
+  background: rgba(15, 18, 24, 0.90); text-decoration: none;
 }
-#nds-root.nds-yt-idle #nds-en-pill.off { opacity: .34; }
+#nds-root.nds-yt-idle #nds-en-pill.off { opacity: .78; }
 #nds-en-pill.off:hover,
 #nds-root.nds-yt-idle #nds-en-pill.off:hover { opacity: 1; }
 #nds-root.nds-panel-on #nds-open,

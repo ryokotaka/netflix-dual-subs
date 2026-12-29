@@ -45,21 +45,23 @@
     translating: false,
     status: '',
     saved: [],
+    showEn: true,           // session-only: always starts ON on every fresh page/video load
     settings: {
       lang: 'ja',
       quizPool: 'saved',
       shrinkVideo: false,
       subSize: '1',
       subPos: '9',
-      subBackdrop: 'none',  // 'none' | 'semi' | 'opaque'
+      subBackdrop: 'semi',  // 'none' | 'semi' | 'opaque' (default semi for readability over bright frames)
+      subBackdropV2: true,
       hideSdh: true,
-      showEn: true,
       showJa: true,
       jaBlur: true,
       jaBottom: true,
       jaMode: 'literal',    // 'literal' | 'machine' | 'official'
       jaOfficial: false,    // legacy compat flag
-      hideNetflix: true,    // hides native captions on Netflix / YouTube / Prime Video
+      hideNetflix: true,    // hides native captions on Netflix / Prime Video
+      hideYoutube: true,    // hides native captions on YouTube (separate so old Netflix hideNetflix:false never leaks)
       autoPause: false,
       hoverPause: true,
       panel: true,
@@ -300,7 +302,7 @@
         <label><input type="checkbox" data-k="showJa"> ${tr('日本語訳を表示', 'Show the translation')}</label>
         <label><input type="checkbox" data-k="jaBlur"> ${tr('右の日本語をぼかす（カーソルを合わせると表示）', 'Blur the translation in the panel (hover to see it)')}</label>
         <label><input type="checkbox" data-k="jaBottom"> ${tr('動画の下の字幕にも日本語を出す', 'Show the translation under the video too')}</label>
-        <label><input type="checkbox" data-k="hideNetflix"> ${tr('元のプレイヤー字幕を隠す', 'Hide native player subtitles')}</label>
+        <label><input type="checkbox" data-k="${SITE === 'youtube' ? 'hideYoutube' : 'hideNetflix'}"> ${tr('元のプレイヤー字幕を隠す', 'Hide native player subtitles')}</label>
         <label>${tr('字幕の背景', 'Subtitle backdrop')}
           <select data-k="subBackdrop">
             <option value="none" ${t2('なし（影のみ）', 'None (shadow only)')}>なし（影のみ）</option>
@@ -355,10 +357,12 @@
   }
 
   function syncEnButtons() {
-    const enOn = S.settings.showEn !== false;
+    const enOn = S.showEn !== false;
     const tip = enOn
       ? L('英語字幕を隠す — 日本語から予測 (E)', 'Hide English subtitles (E)')
       : L('英語字幕を表示 (E)', 'Show English subtitles (E)');
+    enPill.textContent = enOn ? 'EN' : 'EN OFF';
+    enBtn.textContent = 'EN';
     for (const btn of [enBtn, enPill]) {
       btn.classList.toggle('off', !enOn);
       btn.setAttribute('aria-pressed', String(enOn));
@@ -476,10 +480,13 @@
 
   function applySettings() {
     const hasCues = (S.source === 'track' || S.source === 'external') && S.cues.length > 0;
-    const enOn = S.settings.showEn !== false;
-    const wantHide = !!S.settings.hideNetflix;
+    const enOn = S.showEn !== false;
+    const ytActive = SITE === 'youtube' && !!watchId();
+    const wantHide = SITE === 'youtube' ? S.settings.hideYoutube !== false : !!S.settings.hideNetflix;
+    const ytOffscreenHide = ytActive && wantHide;
     const hardHide = wantHide && hasCues;
     const domHide = wantHide && !hasCues && (S.source === 'dom' || (SITE === 'youtube' && !!S.ytTriggerSent[S.movieId]));
+    document.documentElement.classList.toggle('nds-yt-hide-native', ytOffscreenHide);
     document.documentElement.classList.toggle('nds-hide-nf', hardHide);
     document.documentElement.classList.toggle('nds-hide-nf-dom', domHide);
     if ((hardHide || domHide) && SITE === 'prime') {
@@ -507,7 +514,9 @@
     root.style.setProperty('--nds-sub-bottom', S.settings.subPos + 'vh');
     posValEl.textContent = S.settings.subPos + '%';
     settingsBox.querySelectorAll('[data-k]').forEach(i => {
-      if (i.type === 'checkbox') i.checked = !!S.settings[i.dataset.k]; else i.value = S.settings[i.dataset.k];
+      const k = i.dataset.k;
+      if (k === 'showEn') { i.checked = enOn; return; }
+      if (i.type === 'checkbox') i.checked = !!S.settings[k]; else i.value = S.settings[k];
     });
     syncSubViewport();
   }
@@ -522,7 +531,9 @@
   });
   settingsBox.addEventListener('change', e => {
     const k = e.target.dataset.k; if (!k) return;
+    if (k === 'showEn') { toggleEn(e.target.checked); return; }
     S.settings[k] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+    if (k === 'subBackdrop') S.settings.subBackdropV2 = true;
     if (k === 'jaMode') S.settings.jaOfficial = S.settings.jaMode === 'official';
     saveSettings(); applySettings();
     if (k === 'jaMode') applyJaMode();
@@ -569,9 +580,8 @@
   $('.nds-close', root).onclick = () => togglePanel(false);
   openBtn.onclick = () => togglePanel(true);
   function toggleEn(on) {
-    const next = on === undefined ? S.settings.showEn === false : !!on;
-    S.settings.showEn = next;
-    saveSettings();
+    const next = on === undefined ? !S.showEn : !!on;
+    S.showEn = next;
     applySettings();
     renderSub();
     flash(next
@@ -864,14 +874,14 @@
   list.addEventListener('click', e => {
     const row = e.target.closest('.nds-row');
     if (e.target.closest('.nds-w')) {
-      if (S.settings.showEn === false && row && !row.classList.contains('nds-peek')) {
+      if (!S.showEn && row && !row.classList.contains('nds-peek')) {
         row.classList.add('nds-peek');
       }
       if (hoverCtx) askContext(hoverCtx, true);
       return;
     } // word: ask the AI
     if (!row) return;
-    if (S.settings.showEn === false) row.classList.toggle('nds-peek');
+    if (!S.showEn) row.classList.toggle('nds-peek');
     seekToCue(+row.dataset.k);
   });
   let scrollPumpTimer = null;
@@ -931,9 +941,12 @@
     const id = watchId();
     root.style.display = id ? '' : 'none';
     if (!id) {
-      document.documentElement.classList.remove('nds-panel-open', 'nds-hide-nf', 'nds-hide-nf-dom');
+      document.documentElement.classList.remove('nds-panel-open', 'nds-yt-hide-native', 'nds-hide-nf', 'nds-hide-nf-dom');
     }
     document.documentElement.classList.toggle('nds-active', !!id);
+    if (SITE === 'youtube' && id && S.settings.hideYoutube !== false) {
+      document.documentElement.classList.add('nds-yt-hide-native');
+    }
     if (!id) return;
     mount();
     if (++tickCount % 5 === 0) syncSubViewport();
@@ -1082,6 +1095,7 @@
   let fallbackTimer = null;
   function startMovie(id) {
     S.movieId = id; S.cues = []; S.idx = -1; S.source = 'none'; S.jaSource = 'none';
+    S.showEn = true; // always start each new video with English + Japanese visible
     S.hasOfficialJa = false; S.isAsrTrack = false; S.ytTlangCues = null;
     S.extSub = null; S.offsetMs = 0; S.pausedAt = -1; S.hold = null;
     S.subCandidates = []; S.subCandidateIdx = -1; S.subResolved = null; S.extQueryTouched = false;
@@ -2122,6 +2136,19 @@
   chrome.storage.local.get(['nds_settings', 'nds_saved', 'nds_ai'], r => {
     const saved = r.nds_settings || {};
     Object.assign(S.settings, saved);
+    // showEn is session-only: always start ON on fresh page/video load and clean up any legacy stored false
+    if ('showEn' in S.settings) {
+      delete S.settings.showEn;
+      saveSettings();
+    }
+    S.showEn = true;
+    // Upgrade legacy default subBackdrop:'none' once to 'semi' for clear readability over white video frames
+    if (!saved.subBackdropV2) {
+      S.settings.subBackdrop = saved.subBackdrop === 'opaque' ? 'opaque' : 'semi';
+      S.settings.subBackdropV2 = true;
+      saveSettings();
+    }
+    if (typeof saved.hideYoutube !== 'boolean') S.settings.hideYoutube = true;
     if (!saved.lang) S.settings.lang = N.guessLang(navigator.language);
     if (!saved.jaMode) S.settings.jaMode = saved.jaOfficial ? 'official' : 'literal';
     S.saved = r.nds_saved || [];

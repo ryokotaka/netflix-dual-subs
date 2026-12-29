@@ -319,7 +319,9 @@
           const pick = cands[0];
           if (pick && typeof mp.setOption === 'function') {
             // Clear any active YouTube auto-translation (e.g. Japanese) so English captions stream cleanly
-            mp.setOption('captions', 'track', { languageCode: pick.languageCode, vssId: pick.vssId, kind: pick.kind || '' });
+            const cleanTrack = { ...pick };
+            delete cleanTrack.translationLanguage;
+            mp.setOption('captions', 'track', cleanTrack);
             return true;
           }
         }

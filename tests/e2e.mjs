@@ -48,7 +48,7 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>E2E Demo</
 <video></video>
 <script>
 (() => {
-  const store = { nds_ai: 'claude', nds_saved: [], nds_settings: { jaBlur: false, jaBottom: true, jaMode: 'literal' } };
+  const store = { nds_ai: 'claude', nds_saved: [], nds_settings: { jaBlur: false, jaBottom: true, jaMode: 'literal', showEn: false, subBackdrop: 'none' } };
   const cache = {};
   window.__metrics = { literalCalls: 0, cacheGets: 0, cacheSets: 0, extSubSets: 0 };
   const pick = k => k == null ? { ...store } : Object.fromEntries([].concat(k).filter(x => x in store).map(x => [x, store[x]]));
@@ -209,14 +209,19 @@ try {
     const enBtn = document.querySelector('.nds-en-btn');
     const enPill = document.querySelector('#nds-en-pill');
 
+    // Verify legacy showEn:false in storage was ignored (EN starts ON) and subBackdrop upgraded to semi
+    const startedEnOn = !root.classList.contains('nds-noen') && enPill.textContent === 'EN';
+    const upgradedSemi = root.classList.contains('nds-bg-semi');
+
     const jaBefore = jaEl.getBoundingClientRect().top;
     // 1) Click sidebar EN button while video is paused
     enBtn.click();
     const hiddenByBtn = root.classList.contains('nds-noen')
-      && getComputedStyle(enEl).visibility === 'hidden'
+      && (getComputedStyle(enEl).display === 'none' || getComputedStyle(enEl).visibility === 'hidden')
       && getComputedStyle(jaEl).visibility === 'visible'
       && getComputedStyle(jaEl).display !== 'none'
-      && enBtn.getAttribute('aria-pressed') === 'false';
+      && enBtn.getAttribute('aria-pressed') === 'false'
+      && enPill.textContent === 'EN OFF';
     const jaAfter = jaEl.getBoundingClientRect().top;
     const noVerticalJump = Math.abs(jaBefore - jaAfter) < 1;
     const transcriptBlurred = /blur\\(/.test(getComputedStyle(renEl).filter);
@@ -259,6 +264,7 @@ try {
     window.__setT(6);
     v.play();
     return {
+      startedEnOn, upgradedSemi,
       hiddenByBtn, noVerticalJump, transcriptBlurred, peekUnblurred, restoredByBtn,
       pillVisibleClosed, hiddenByPill, restoredByPill,
       hiddenByKey, restoredByKey, ctrlIgnored, inputIgnored,
