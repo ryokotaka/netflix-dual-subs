@@ -1008,14 +1008,24 @@
     if (d.__nds === 'yt_timedtext' && SITE === 'youtube') {
       const mid = d.movieId || watchId();
       if (!mid || !d.body) return;
+      const meta = d.url ? N.classifyYouTubeTimedtextUrl(d.url) : {
+        lang: String(d.lang || ''),
+        kind: String(d.kind || ''),
+        tlang: String(d.tlang || ''),
+        effectiveLang: String(d.tlang || d.lang || ''),
+        isEnglish: /^en(?:$|[-_])/i.test(String(d.tlang || d.lang || '')),
+        canStripTlangForEn: !/^en(?:$|[-_])/i.test(String(d.tlang || d.lang || '')) && /^en(?:$|[-_])/i.test(String(d.lang || '')) && !!d.tlang,
+      };
+      const entry = { ...d, lang: meta.lang, kind: meta.kind, tlang: meta.tlang, isEnglish: meta.isEnglish };
       const listForMovie = S.ytTimedtextByMovie[mid] || (S.ytTimedtextByMovie[mid] = []);
-      listForMovie.push(d);
+      listForMovie.push(entry);
       if (S.movieId !== mid || S.source === 'external') return;
-      const isEn = /^en/i.test(d.lang || '') && !d.tlang;
-      const isTlang = d.tlang && d.tlang.toLowerCase().startsWith(lang().split('-')[0]);
-      if (isEn && (S.source !== 'track' || (!d.kind && S.isAsrTrack))) {
+      const isTlang = !!meta.tlang && meta.tlang.toLowerCase().startsWith(lang().split('-')[0]);
+      if (meta.isEnglish && (S.source !== 'track' || (!meta.kind && S.isAsrTrack))) {
         const parsed = N.parseSubtitles(d.body);
-        if (parsed.length) installTrackCues(mid, parsed, d.kind === 'asr');
+        if (parsed.length && N.isLikelyEnglishCues(parsed)) {
+          installTrackCues(mid, parsed, meta.kind === 'asr');
+        }
       } else if (isTlang) {
         const parsed = N.parseSubtitles(d.body);
         if (parsed.length) S.ytTlangCues = parsed;
@@ -1088,10 +1098,10 @@
       if (S.tracksByMovie[id] && S.tracksByMovie[id].length) {
         loadTracks(id);
       } else if (SITE === 'youtube' && S.ytTimedtextByMovie[id]) {
-        const enHit = S.ytTimedtextByMovie[id].find(x => /^en/i.test(x.lang) && !x.tlang);
+        const enHit = S.ytTimedtextByMovie[id].find(x => x.isEnglish);
         if (enHit) {
           const parsed = N.parseSubtitles(enHit.body);
-          if (parsed.length) { installTrackCues(id, parsed, enHit.kind === 'asr'); return; }
+          if (parsed.length && N.isLikelyEnglishCues(parsed)) { installTrackCues(id, parsed, enHit.kind === 'asr'); return; }
         }
       } else if (SITE === 'prime') {
         if (tryPrimeCapturedBodies(id)) return;
@@ -1168,6 +1178,8 @@
       en: spoken(c.text), ja: '', jaLit: '', jaMt: '', jaNf: '',
     })).filter(c => c.en);
     if (!cleaned.length) return;
+    // Safeguard: never install Japanese auto-translated captions as English cues
+    if ((SITE === 'youtube' || SITE === 'prime') && !N.isLikelyEnglishCues(cleaned)) return;
     S.cues = S.offsetMs ? N.applyOffset(cleaned, S.offsetMs) : cleaned;
     S.source = 'track';
     S.isAsrTrack = !!isAsr;
@@ -1305,8 +1317,8 @@
       let text = '';
       if (SITE === 'youtube') {
         text = readYouTubeDomCaption();
-        // If YouTube CC is currently set to Japanese auto-translate (no English words), switch it to English instead of scraping Japanese
-        if (text && !/[A-Za-z]{2,}/.test(text)) {
+        // If YouTube CC is currently set to Japanese auto-translate (contains kana), switch it to English instead of scraping Japanese
+        if (text && !N.isLikelyEnglishCues([{ text }])) {
           if (!switchedYtLang) {
             switchedYtLang = true;
             window.postMessage({ __nds: 'yt_trigger_captions', lang: 'en' }, '*');

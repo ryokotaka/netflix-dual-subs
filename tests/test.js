@@ -445,6 +445,31 @@ test('resolveShortcut handles KeyE toggle, ignores inputs/modifiers, and avoids 
   }
 });
 
+test('classifyYouTubeTimedtextUrl, stripYouTubeTlang, and isLikelyEnglishCues guard against lang=en&tlang=ja', () => {
+  const jaAuto = N.classifyYouTubeTimedtextUrl('https://www.youtube.com/api/timedtext?v=abc123&lang=en&tlang=ja&pot=XYZ&fmt=json3');
+  assert.equal(jaAuto.videoId, 'abc123');
+  assert.equal(jaAuto.lang, 'en');
+  assert.equal(jaAuto.tlang, 'ja');
+  assert.equal(jaAuto.effectiveLang, 'ja');
+  assert.equal(jaAuto.isEnglish, false, 'lang=en&tlang=ja must NEVER be classified as English');
+  assert.equal(jaAuto.canStripTlangForEn, true, 'should flag that stripping tlang yields signed English URL');
+
+  const stripped = N.stripYouTubeTlang('https://www.youtube.com/api/timedtext?v=abc123&lang=en&tlang=ja&pot=XYZ&fmt=json3');
+  assert.equal(new URL(stripped).searchParams.get('tlang'), null);
+  assert.equal(new URL(stripped).searchParams.get('lang'), 'en');
+  assert.equal(new URL(stripped).searchParams.get('pot'), 'XYZ');
+  assert.equal(N.classifyYouTubeTimedtextUrl(stripped).isEnglish, true);
+
+  const manualJa = N.classifyYouTubeTimedtextUrl('https://www.youtube.com/api/timedtext?v=abc123&lang=ja&fmt=json3');
+  assert.equal(manualJa.isEnglish, false);
+  assert.equal(manualJa.canStripTlangForEn, false);
+
+  // Content safeguard rejects Japanese text even when it contains English acronyms like ARR
+  assert.equal(N.isLikelyEnglishCues([{ text: 'イライジャ、1年かそれ以上前にも話したのを覚えているよ。' }]), false);
+  assert.equal(N.isLikelyEnglishCues([{ text: 'ビジネスは年間5M ARRを売り上げています。' }]), false);
+  assert.equal(N.isLikelyEnglishCues([{ text: 'I remember talking to you a year ago when you called from your car.' }]), true);
+});
+
 (async () => {
   let passed = 0;
   for (const [name, fn] of tests) {

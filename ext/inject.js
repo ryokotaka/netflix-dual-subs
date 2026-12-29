@@ -152,18 +152,74 @@
     }
 
     const recentTimedtext = [];
-    function emitTimedtext(url, body) {
+    const fetchedEnDerived = new Set();
+
+    function stripTlangUrl(rawUrl) {
+      try {
+        const u = new URL(rawUrl, location.origin);
+        u.searchParams.delete('tlang');
+        if (!u.searchParams.get('fmt')) u.searchParams.set('fmt', 'json3');
+        return u.toString();
+      } catch (e) { return ''; }
+    }
+
+    function buildEnglishPotUrlFromBase(enBaseUrl, donorUrl) {
+      try {
+        const enU = new URL(enBaseUrl, location.origin);
+        const srcU = new URL(donorUrl, location.origin);
+        enU.searchParams.delete('tlang');
+        for (const p of ['pot', 'potc', 'c', 'cver', 'cplayer', 'cbr', 'cbrver', 'cos', 'cosver', 'cplatform', 'xorb', 'xobt', 'xovt']) {
+          const val = srcU.searchParams.get(p);
+          if (val && !enU.searchParams.has(p)) enU.searchParams.set(p, val);
+        }
+        enU.searchParams.set('fmt', 'json3');
+        return enU.toString();
+      } catch (e) { return ''; }
+    }
+
+    async function fetchDerivedEnglish(enUrl) {
+      if (!enUrl || fetchedEnDerived.has(enUrl)) return false;
+      fetchedEnDerived.add(enUrl);
+      if (fetchedEnDerived.size > 50) fetchedEnDerived.clear();
+      try {
+        const r = await origFetch.call(window, enUrl, { credentials: 'same-origin' });
+        if (r && r.ok) {
+          const text = await r.text();
+          if (text && text.trim()) {
+            emitTimedtext(enUrl, text, true);
+            return true;
+          }
+        }
+      } catch (e) { /* ignore */ }
+      return false;
+    }
+
+    function emitTimedtext(url, body, fromDerived) {
       if (!body || !body.trim()) return;
       try {
         const u = new URL(url, location.origin);
         const videoId = u.searchParams.get('v') || ytVideoId() || '';
-        const lang = u.searchParams.get('lang') || '';
-        const kind = u.searchParams.get('kind') || '';
-        const tlang = u.searchParams.get('tlang') || '';
+        const lang = (u.searchParams.get('lang') || '').trim();
+        const kind = (u.searchParams.get('kind') || '').trim();
+        const tlang = (u.searchParams.get('tlang') || '').trim();
         const msg = { __nds: 'yt_timedtext', videoId, movieId: videoId ? 'yt:' + videoId : '', url: u.toString(), lang, kind, tlang, body };
         recentTimedtext.push(msg);
         if (recentTimedtext.length > 10) recentTimedtext.shift();
         window.postMessage(msg, '*');
+
+        // If YouTube requested auto-translated captions (e.g. lang=en&tlang=ja), tlang is NOT signed
+        // in sparams: immediately fetch the same signed URL with tlang removed to get real English!
+        if (!fromDerived && /^en(?:$|[-_])/i.test(lang) && tlang && !/^en(?:$|[-_])/i.test(tlang)) {
+          fetchDerivedEnglish(stripTlangUrl(u.toString()));
+        } else if (!fromDerived && !/^en(?:$|[-_])/i.test(lang) && u.searchParams.get('pot')) {
+          // User had a manual non-English track (e.g. lang=ja) selected: transfer pot/client params
+          // onto the English track's baseUrl from playerResponse to fetch real English immediately.
+          const pr = getYtPlayerResponse(videoId);
+          const rawTracks = (pr && pr.captions && pr.captions.playerCaptionsTracklistRenderer && pr.captions.playerCaptionsTracklistRenderer.captionTracks) || [];
+          const enCands = rawTracks.filter(t => t && t.baseUrl && /^en(?:$|[-_])/i.test(t.languageCode || ''));
+          enCands.sort((a, b) => (a.kind === 'asr' ? 1 : 0) - (b.kind === 'asr' ? 1 : 0));
+          if (enCands[0]) fetchDerivedEnglish(buildEnglishPotUrlFromBase(enCands[0].baseUrl, u.toString()));
+        }
       } catch (e) { /* ignore */ }
     }
 
@@ -277,18 +333,25 @@
           .map(e => e.name)
           .filter(u => u && u.includes('/api/timedtext') && (!vid || u.includes('v=' + vid)));
         // Prioritize URLs that carry YouTube's POToken (pot=) and are newest
-        entries.sort((a, b) => (b.includes('pot=') ? 1 : 0) - (a.includes('pot=') ? 1 : 0));
         const ordered = entries.filter(u => u.includes('pot=')).reverse()
           .concat(entries.filter(u => !u.includes('pot=')).reverse());
         for (const url of ordered) {
           const u = new URL(url, location.origin);
-          if (u.searchParams.get('tlang')) continue;
           const lg = (u.searchParams.get('lang') || '').toLowerCase();
-          if (pref && lg && !lg.startsWith(pref)) continue;
-          const r = await origFetch.call(window, url, { credentials: 'same-origin' });
+          const tlang = (u.searchParams.get('tlang') || '').toLowerCase();
+          // If YouTube already fetched lang=en&tlang=ja&pot=..., strip tlang to fetch real English!
+          let targetUrl = url;
+          if (pref && lg.startsWith(pref) && tlang && !tlang.startsWith(pref)) {
+            targetUrl = stripTlangUrl(url);
+          } else if (tlang && (!pref || !tlang.startsWith(pref))) {
+            continue;
+          } else if (pref && lg && !lg.startsWith(pref)) {
+            continue;
+          }
+          const r = await origFetch.call(window, targetUrl, { credentials: 'same-origin' });
           if (r && r.ok) {
             const text = await r.text();
-            if (text && text.trim()) { emitTimedtext(url, text); return true; }
+            if (text && text.trim()) { emitTimedtext(targetUrl, text, true); return true; }
           }
         }
       } catch (e) { /* ignore */ }

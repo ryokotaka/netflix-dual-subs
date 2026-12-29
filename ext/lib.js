@@ -47,6 +47,43 @@
     return u.searchParams.get('gti') || u.searchParams.get('asin') || u.searchParams.get('titleId') || null;
   }
 
+  // Classify a YouTube /api/timedtext URL cleanly (never confuse lang=en&tlang=ja with English!)
+  function classifyYouTubeTimedtextUrl(urlStr) {
+    let u;
+    try { u = new URL(String(urlStr || ''), 'https://www.youtube.com'); } catch (e) {
+      return { videoId: '', lang: '', kind: '', tlang: '', effectiveLang: '', isEnglish: false, canStripTlangForEn: false };
+    }
+    const videoId = u.searchParams.get('v') || '';
+    const lang = (u.searchParams.get('lang') || '').trim();
+    const kind = (u.searchParams.get('kind') || '').trim();
+    const tlang = (u.searchParams.get('tlang') || '').trim();
+    const effectiveLang = tlang || lang;
+    const isEnglish = /^en(?:$|[-_])/i.test(effectiveLang);
+    const canStripTlangForEn = !isEnglish && /^en(?:$|[-_])/i.test(lang) && !!tlang;
+    return { videoId, lang, kind, tlang, effectiveLang, isEnglish, canStripTlangForEn };
+  }
+
+  // Strip tlang= from a signed YouTube timedtext URL (tlang is not in sparams) to obtain real English cues.
+  function stripYouTubeTlang(urlStr) {
+    try {
+      const u = new URL(String(urlStr || ''), 'https://www.youtube.com');
+      u.searchParams.delete('tlang');
+      if (!u.searchParams.get('fmt')) u.searchParams.set('fmt', 'json3');
+      return u.toString();
+    } catch (e) { return ''; }
+  }
+
+  // Content safeguard: reject Japanese auto-translated text (hiragana/katakana) from being treated as English cues.
+  function isLikelyEnglishCues(cues) {
+    if (!Array.isArray(cues) || !cues.length) return false;
+    const sample = cues.slice(0, 20).map(c => (c && (c.text || c.en)) || '').join(' ');
+    const kana = (sample.match(/[ぁ-んァ-ヶ]/g) || []).length;
+    const latin = (sample.match(/[A-Za-z]/g) || []).length;
+    if (kana >= 4 && kana * 2 >= latin) return false;
+    if (kana >= 12) return false;
+    return latin >= 6;
+  }
+
   // ---------- subtitle parsing ----------
   function decodeEntities(s) {
     return String(s || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
@@ -997,6 +1034,7 @@
 
   const api = {
     detectSite, extractYoutubeId, extractPrimeId,
+    classifyYouTubeTimedtextUrl, stripYouTubeTlang, isLikelyEnglishCues,
     parseClock, parseVTT, parseSRT, parseTTML, parseYouTubeJson3, parseYouTubeXml, splitLongCues, parseSubtitles,
     applyOffset, decodeSubtitleBuffer, alignCues,
     isGzipBytes, isZipBytes, extractSubtitleFromZip, extractSubtitleFromBytes, stripSubtitleAds,
