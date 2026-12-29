@@ -196,6 +196,81 @@ try {
   assert.equal(m2.literalCalls, 1, 'switching back to literal must reuse cached translation with 0 extra AI calls');
   console.log('✓ Switching modes & zero extra API calls on cached literal lines');
 
+  // Test 1-button EN toggle (sidebar + on-player pill), KeyE shortcut, paused instant toggle,
+  // zero vertical jump on Japanese line, transcript spoiler blur, and input guard
+  const enCheck = await js(`(() => {
+    const v = document.querySelector('video');
+    v.pause();
+    const root = document.querySelector('#nds-root');
+    const enEl = document.querySelector('#nds-sub .nds-en');
+    const jaEl = document.querySelector('#nds-sub .nds-ja');
+    const renEl = document.querySelector('.nds-row .nds-ren');
+    const rowEl = document.querySelector('.nds-row');
+    const enBtn = document.querySelector('.nds-en-btn');
+    const enPill = document.querySelector('#nds-en-pill');
+
+    const jaBefore = jaEl.getBoundingClientRect().top;
+    // 1) Click sidebar EN button while video is paused
+    enBtn.click();
+    const hiddenByBtn = root.classList.contains('nds-noen')
+      && getComputedStyle(enEl).visibility === 'hidden'
+      && getComputedStyle(jaEl).visibility === 'visible'
+      && getComputedStyle(jaEl).display !== 'none'
+      && enBtn.getAttribute('aria-pressed') === 'false';
+    const jaAfter = jaEl.getBoundingClientRect().top;
+    const noVerticalJump = Math.abs(jaBefore - jaAfter) < 1;
+    const transcriptBlurred = /blur\\(/.test(getComputedStyle(renEl).filter);
+
+    // Clicking a row peeks its blurred English text
+    rowEl.click();
+    const peekUnblurred = rowEl.classList.contains('nds-peek') && getComputedStyle(renEl).filter === 'none';
+
+    // Restore EN via sidebar button (still paused)
+    enBtn.click();
+    const restoredByBtn = !root.classList.contains('nds-noen')
+      && getComputedStyle(enEl).visibility === 'visible'
+      && getComputedStyle(renEl).filter === 'none'
+      && enBtn.getAttribute('aria-pressed') === 'true';
+
+    // 2) Close sidebar and toggle via floating on-player EN pill
+    document.querySelector('.nds-close').click();
+    const pillVisibleClosed = getComputedStyle(enPill).display !== 'none';
+    enPill.click();
+    const hiddenByPill = root.classList.contains('nds-noen') && enPill.getAttribute('aria-pressed') === 'false';
+    enPill.click();
+    const restoredByPill = !root.classList.contains('nds-noen') && enPill.getAttribute('aria-pressed') === 'true';
+    document.querySelector('#nds-open').click();
+
+    // 3) Keyboard shortcut E on window toggles EN, but is ignored inside input or with Ctrl
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyE', key: 'e', bubbles: true }));
+    const hiddenByKey = root.classList.contains('nds-noen');
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyE', key: 'e', bubbles: true }));
+    const restoredByKey = !root.classList.contains('nds-noen');
+
+    // Ctrl+E ignored
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyE', key: 'e', ctrlKey: true, bubbles: true }));
+    const ctrlIgnored = !root.classList.contains('nds-noen');
+
+    // KeyE inside text input ignored
+    const inp = document.querySelector('.nds-ext-q');
+    inp.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyE', key: 'e', bubbles: true }));
+    const inputIgnored = !root.classList.contains('nds-noen');
+
+    window.__setT(6);
+    v.play();
+    return {
+      hiddenByBtn, noVerticalJump, transcriptBlurred, peekUnblurred, restoredByBtn,
+      pillVisibleClosed, hiddenByPill, restoredByPill,
+      hiddenByKey, restoredByKey, ctrlIgnored, inputIgnored,
+    };
+  })()`);
+  for (const [k, v] of Object.entries(enCheck)) {
+    assert.equal(v, true, `EN toggle check failed: ${k}`);
+  }
+  await sleep(50);
+  await js(`window.__setT(6)`);
+  console.log('✓ 1-button EN toggle (sidebar + on-player pill), KeyE shortcut, paused zero-jump, transcript blur, and input guard');
+
   // Verify the [x] clear-external-subtitle row is hidden before any external sub is loaded
   await js(`document.querySelector('.nds-extbtn').click()`);
   const clearHiddenBefore = await js(`getComputedStyle(document.querySelector('.nds-ext-file')).display === 'none'`);

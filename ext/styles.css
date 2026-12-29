@@ -66,10 +66,18 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
   text-shadow: 0 0 4px #000, 0 2px 6px #000;
 }
 #nds-root.nds-noja .nds-ja, #nds-root.nds-noja .nds-rja { display: none; }
-#nds-root:not(.nds-ja-bottom) .nds-ja { display: none; } /* Japanese only in the side panel unless asked */
+#nds-root:not(.nds-ja-bottom):not(.nds-noen) .nds-ja { display: none; } /* Japanese only in the side panel unless asked (or predicting EN) */
 /* try the English first; hover a row to check the Japanese */
 #nds-root.nds-ja-blur .nds-rja { filter: blur(5px); transition: filter .15s; }
 #nds-root.nds-ja-blur .nds-row:hover .nds-rja { filter: none; }
+/* Japanese -> English prediction mode (EN hidden): keep layout steady (zero jump on .nds-ja),
+   prevent invisible word hovers, blur sidebar English until hovered/peeked, and unblur sidebar Japanese */
+#nds-root.nds-noen .nds-en { visibility: hidden; opacity: 0; pointer-events: none; }
+#nds-root.nds-noen .nds-en .nds-w { pointer-events: none; }
+#nds-root.nds-noen .nds-ren { filter: blur(6px); transition: filter .15s; user-select: none; }
+#nds-root.nds-noen .nds-row:hover .nds-ren,
+#nds-root.nds-noen .nds-row.nds-peek .nds-ren { filter: none; user-select: auto; }
+#nds-root.nds-noen.nds-ja-blur .nds-rja { filter: none; }
 
 /* ---- hover popup ---- */
 #nds-pop {
@@ -105,7 +113,8 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
   display: none; flex-direction: column; font-size: 13px;
 }
 #nds-root.nds-yt-inline #nds-panel { top: 56px; bottom: 16px; }
-#nds-root.nds-yt-inline #nds-open { top: 66px; }
+#nds-root.nds-yt-inline #nds-open,
+#nds-root.nds-yt-inline #nds-en-pill { top: 66px; }
 /* Solid opaque backdrop on Prime Video so player overlay controls (1x, fullscreen, etc.) never bleed through */
 #nds-root.nds-prime #nds-panel { bottom: 112px; background: #111715; box-shadow: -6px 0 24px rgba(0,0,0,.7); }
 #nds-root.nds-panel-on #nds-panel { display: flex; }
@@ -113,16 +122,43 @@ html.nds-hide-nf .persistentPanel { opacity: 0 !important; pointer-events: none 
   position: fixed; top: 14px; right: 14px; z-index: 2147483640; width: 36px; height: 36px;
   border-radius: 50%; border: 0; background: var(--nds-accent); color: var(--nds-accent-ink) !important; font-weight: 700; opacity: .9;
 }
-#nds-root.nds-panel-on #nds-open { display: none; }
+/* Floating on-player 1-click EN toggle pill (visible when panel is closed / fullscreen) */
+#nds-en-pill {
+  position: fixed; top: 14px; right: 58px; z-index: 2147483640; height: 36px; padding: 0 11px;
+  border-radius: 99px; border: 1px solid rgba(147, 209, 182, 0.55);
+  background: rgba(17, 23, 21, 0.78); color: var(--nds-accent) !important;
+  font-size: 12px; font-weight: 700; letter-spacing: .04em; opacity: .55;
+  transition: opacity .15s, background .15s, color .15s, border-color .15s;
+}
+#nds-en-pill:hover { opacity: 1; background: var(--nds-bg); }
+#nds-en-pill.off {
+  opacity: .72; color: var(--nds-dim) !important; border-color: rgba(214, 240, 226, 0.25);
+  text-decoration: line-through;
+}
+#nds-en-pill.off:hover { opacity: 1; }
+#nds-root.nds-panel-on #nds-open,
+#nds-root.nds-panel-on #nds-en-pill { display: none; }
 .nds-head { display: flex; align-items: center; gap: 2px; padding: 8px 6px; border-bottom: 1px solid var(--nds-line); }
-.nds-head button { white-space: nowrap; background: none; border: 0; padding: 6px 6px; border-radius: 6px; color: var(--nds-dim) !important; }
+.nds-head button { white-space: nowrap; background: none; border: 0; padding: 6px 5px; border-radius: 6px; color: var(--nds-dim) !important; }
 .nds-head button.on { color: var(--nds-text) !important; box-shadow: inset 0 -2px 0 var(--nds-accent); }
 .nds-head button:hover { background: rgba(255,255,255,.06); }
+.nds-head .nds-en-btn {
+  flex: none; padding: 2px 6px; border-radius: 99px; font-size: 11px; font-weight: 700; letter-spacing: .03em;
+  border: 1px solid var(--nds-accent); background: var(--nds-accent-soft); color: var(--nds-accent) !important;
+  box-shadow: none;
+}
+.nds-head .nds-en-btn:hover { background: var(--nds-accent); color: var(--nds-accent-ink) !important; }
+.nds-head .nds-en-btn.off {
+  border-color: var(--nds-line); background: transparent; color: var(--nds-dim) !important;
+  text-decoration: line-through; opacity: .75;
+}
+.nds-head .nds-en-btn.off:hover { opacity: 1; border-color: var(--nds-accent); color: var(--nds-text) !important; }
 .nds-sp { flex: 1; }
 .nds-extbtn, .nds-gear, .nds-close { flex: none; }
 /* English tab names are longer: tighter tabs so icons stay inside the panel */
-#nds-root:lang(en) .nds-head { gap: 0; padding: 8px 4px; }
-#nds-root:lang(en) .nds-head button { padding: 6px 4px; font-size: 12px; }
+#nds-root:lang(en) .nds-head { gap: 0; padding: 8px 3px; }
+#nds-root:lang(en) .nds-head button { padding: 6px 3px; font-size: 11px; }
+#nds-root:lang(en) .nds-head .nds-en-btn { padding: 2px 5px; font-size: 10px; }
 .nds-settings { padding: 10px 14px; border-bottom: 1px solid var(--nds-line); display: grid; gap: 6px; max-height: 55vh; overflow-y: auto; }
 .nds-settings[hidden] { display: none; }
 .nds-settings label { display: flex; gap: 8px; align-items: center; cursor: pointer; flex-wrap: wrap; }

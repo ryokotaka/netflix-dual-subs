@@ -417,6 +417,23 @@ test('extractSubtitleFromBytes handles GZIP and ZIP (STORE & DEFLATE, skips __MA
   assert.equal(zipOut.text, srt);
 });
 
+test('resolveShortcut handles KeyE toggle, ignores inputs/modifiers, and avoids native player keys', () => {
+  assert.equal(N.resolveShortcut({ code: 'KeyE', target: { tagName: 'BODY' } }), 'en');
+  assert.equal(N.resolveShortcut({ code: 'KeyE', shiftKey: true, target: { tagName: 'DIV' } }), 'en');
+  assert.equal(N.resolveShortcut({ code: 'KeyE', ctrlKey: true, target: { tagName: 'BODY' } }), null);
+  assert.equal(N.resolveShortcut({ code: 'KeyE', metaKey: true, target: { tagName: 'BODY' } }), null);
+  assert.equal(N.resolveShortcut({ code: 'KeyE', altKey: true, target: { tagName: 'BODY' } }), null);
+  assert.equal(N.resolveShortcut({ code: 'KeyE', target: { tagName: 'INPUT' } }), null);
+  assert.equal(N.resolveShortcut({ code: 'KeyE', target: { tagName: 'TEXTAREA' } }), null);
+  assert.equal(N.resolveShortcut({ code: 'KeyE', target: { tagName: 'SELECT' } }), null);
+  assert.equal(N.resolveShortcut({ code: 'KeyE', target: { tagName: 'DIV', isContentEditable: true } }), null);
+
+  // Verify no collision with common native player shortcuts
+  for (const nativeCode of ['Space', 'KeyK', 'KeyL', 'KeyF', 'KeyM', 'KeyC', 'KeyT', 'KeyI', 'Semicolon', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']) {
+    assert.equal(N.SHORTCUT_MAP[nativeCode], undefined, `shortcut collides with native key ${nativeCode}`);
+  }
+});
+
 (async () => {
   let passed = 0;
   for (const [name, fn] of tests) {

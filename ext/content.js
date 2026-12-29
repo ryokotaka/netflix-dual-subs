@@ -53,6 +53,7 @@
       subPos: '9',
       subBackdrop: 'none',  // 'none' | 'semi' | 'opaque'
       hideSdh: true,
+      showEn: true,
       showJa: true,
       jaBlur: true,
       jaBottom: true,
@@ -234,6 +235,7 @@
         <button data-tab="quiz">${tr('復習', 'Review')}<span class="nds-due"></span></button>
         <button data-tab="hist">${tr('履歴', 'History')}</button>
         <span class="nds-sp"></span>
+        <button class="nds-en-btn" aria-pressed="true" ${tt('英語字幕 表示/非表示 (E)', 'Toggle English subtitles (E)')}>EN</button>
         <button class="nds-extbtn" ${tt('外部字幕・タイミング調整', 'External subtitles & offset')}>📄</button>
         <button class="nds-gear" ${tt('設定', 'Settings')}>⚙</button>
         <button class="nds-close" ${tt('パネルを閉じる', 'Close the panel')}>✕</button>
@@ -284,6 +286,7 @@
           </select>
         </label>
         <label><input type="checkbox" data-k="hideSdh"> ${tr('効果音・話者名・歌詞を隠す（[laughs] など）', 'Hide sound effects, speaker names and lyrics ([laughs] etc.)')}</label>
+        <label><input type="checkbox" data-k="showEn"> ${tr('英語字幕を表示 (E)', 'Show English subtitles (E)')}</label>
         <label><input type="checkbox" data-k="showJa"> ${tr('日本語訳を表示', 'Show the translation')}</label>
         <label><input type="checkbox" data-k="jaBlur"> ${tr('右の日本語をぼかす（カーソルを合わせると表示）', 'Blur the translation in the panel (hover to see it)')}</label>
         <label><input type="checkbox" data-k="jaBottom"> ${tr('動画の下の字幕にも日本語を出す', 'Show the translation under the video too')}</label>
@@ -306,8 +309,8 @@
         <label><input type="checkbox" data-k="hoverPause"> ${tr('カーソルで一時停止（字幕の単語・右のパネル）', 'Pause while the cursor is on a word or the panel')}</label>
         ${SITE === 'netflix' ? `<label><input type="checkbox" data-k="shrinkVideo"> ${tr('パネルを開いている間は動画を左に縮める', 'Shrink the video beside the open panel')}</label>` : ''}
         <div class="nds-gk">${tr('AI（直訳・単語解説）：', 'AI (literal & explanations): ')}<span class="nds-gstate"></span> <button class="nds-gset">${tr('APIキーを設定', 'Set an API key')}</button></div>
-        <div class="nds-keys">${tr('、前の文 ／ 。もう一度 ／ ・次の文 ／ R リピート ／ J 日本語 ／ Q 自動停止 ／ P パネル ／ [ ] 字幕ずれ±0.1s',
-          ', prev / . again / / next / R repeat / J show translation / Q auto-pause / P panel / [ ] offset ±0.1s')}</div>
+        <div class="nds-keys">${tr('E 英語表示/非表示 ／ 、前の文 ／ 。もう一度 ／ ・次の文 ／ R リピート ／ J 日本語 ／ Q 自動停止 ／ P パネル ／ [ ] 字幕ずれ±0.1s',
+          'E toggle EN / , prev / . again / / next / R repeat / J show translation / Q auto-pause / P panel / [ ] offset ±0.1s')}</div>
       </div>
       <div class="nds-status"></div>
       <div class="nds-list"></div>
@@ -315,6 +318,7 @@
       <div class="nds-quiz" hidden></div>
       <div class="nds-hist" hidden></div>
     </div>
+    <button id="nds-en-pill" aria-pressed="true" ${tt('英語字幕 表示/非表示 (E)', 'Toggle English subtitles (E)')}>EN</button>
     <button id="nds-open" ${tt('字幕パネル (P)', 'Subtitle panel (P)')}>${tr('字', 'Aa')}</button>
     <div id="nds-pop" hidden></div>
     <div id="nds-drop-overlay">${tr('📂 字幕ファイル (.srt / .vtt / .zip) をドロップして読み込み', '📂 Drop a subtitle file (.srt / .vtt / .zip) to load')}</div>`;
@@ -327,6 +331,7 @@
   const candsWrap = $('.nds-cands', root), candListEl = $('.nds-cand-list', root);
   const extFileInput = $('.nds-ext-input', root), extDrop = $('.nds-ext-drop', root), extFileRow = $('.nds-ext-file', root);
   const extNameEl = $('.nds-ext-name', root), extOffEl = $('.nds-ext-off', root), extCoverBtn = $('.nds-ext-cover', root);
+  const enBtn = $('.nds-en-btn', root), enPill = $('#nds-en-pill', root), openBtn = $('#nds-open', root);
   const posValEl = $('.nds-pos-val', root);
 
   function applyUiLang() {
@@ -336,6 +341,19 @@
     root.querySelectorAll('[data-pja]').forEach(e => { e.placeholder = isJa() ? e.dataset.pja : e.dataset.pen; });
     root.lang = k;
     setAi(S.ai);
+    syncEnButtons();
+  }
+
+  function syncEnButtons() {
+    const enOn = S.settings.showEn !== false;
+    const tip = enOn
+      ? L('英語字幕を隠す — 日本語から予測 (E)', 'Hide English subtitles (E)')
+      : L('英語字幕を表示 (E)', 'Show English subtitles (E)');
+    for (const btn of [enBtn, enPill]) {
+      btn.classList.toggle('off', !enOn);
+      btn.setAttribute('aria-pressed', String(enOn));
+      btn.title = tip;
+    }
   }
 
   function mount() {
@@ -381,7 +399,9 @@
 
   function applySettings() {
     const hasCues = (S.source === 'track' || S.source === 'external') && S.cues.length > 0;
+    const enOn = S.settings.showEn !== false;
     document.documentElement.classList.toggle('nds-hide-nf', !!(S.settings.hideNetflix && hasCues));
+    root.classList.toggle('nds-noen', !enOn);
     root.classList.toggle('nds-noja', !S.settings.showJa);
     root.classList.toggle('nds-ja-bottom', !!S.settings.jaBottom);
     root.classList.toggle('nds-ja-blur', !!S.settings.jaBlur);
@@ -389,6 +409,9 @@
     root.classList.toggle('nds-bg-semi', S.settings.subBackdrop === 'semi');
     root.classList.toggle('nds-bg-opaque', S.settings.subBackdrop === 'opaque');
     extCoverBtn.classList.toggle('on', S.settings.subBackdrop === 'opaque');
+    syncEnButtons();
+    if (enOn) list.querySelectorAll('.nds-row.nds-peek').forEach(r => r.classList.remove('nds-peek'));
+    else if (popAnchor && subEn.contains(popAnchor)) hidePop();
     // opt-in: shrink Netflix video into the space beside the panel
     document.documentElement.classList.toggle('nds-panel-open', !!(SITE === 'netflix' && S.settings.panel && S.settings.shrinkVideo));
     root.style.setProperty('--nds-sub-scale', S.settings.subSize);
@@ -450,10 +473,22 @@
   };
   $('.nds-gset', root).onclick = () => (alive() ? chrome.runtime.sendMessage({ type: 'openOptions' }) : orphaned());
   chrome.storage.onChanged.addListener(ch => { if (ch.nds_ai) setAi(ch.nds_ai.newValue); });
+  enBtn.onclick = () => toggleEn();
+  enPill.onclick = () => toggleEn();
   $('.nds-extbtn', root).onclick = () => { extBox.hidden = !extBox.hidden; if (!extBox.hidden) syncExtQueryInput(false); };
   $('.nds-gear', root).onclick = () => { settingsBox.hidden = !settingsBox.hidden; };
   $('.nds-close', root).onclick = () => togglePanel(false);
-  $('#nds-open', root).onclick = () => togglePanel(true);
+  openBtn.onclick = () => togglePanel(true);
+  function toggleEn(on) {
+    const next = on === undefined ? S.settings.showEn === false : !!on;
+    S.settings.showEn = next;
+    saveSettings();
+    applySettings();
+    renderSub();
+    flash(next
+      ? L('英語字幕 ON (E)', 'English subtitles: ON (E)')
+      : L('英語字幕 OFF — 予測モード (E)', 'English subtitles: OFF (E)'));
+  }
   function togglePanel(on) {
     S.settings.panel = on === undefined ? !S.settings.panel : on; saveSettings(); applySettings();
     if (S.settings.panel) scrollToActive(true);
@@ -474,6 +509,8 @@
     panel.addEventListener(ev, e => e.stopPropagation());
     pop.addEventListener(ev, e => e.stopPropagation());
     subWrap.addEventListener(ev, e => e.stopPropagation());
+    enPill.addEventListener(ev, e => e.stopPropagation());
+    openBtn.addEventListener(ev, e => e.stopPropagation());
   }
 
   function setStatus(s) { S.status = s; statusEl.textContent = s; statusEl.hidden = !s; }
@@ -553,6 +590,8 @@
     S.source = 'external';
     S.hasOfficialJa = false;
     S.idx = -1;
+    S.hold = null;
+    S.pausedAt = -1;
     setStatus('');
     extBox.hidden = false;
     updateExtUi();
@@ -719,8 +758,16 @@
       `<div class="nds-rja">${esc(c.ja || '').replace(/\n/g, ' ')}</div></div></div>`).join('');
   }
   list.addEventListener('click', e => {
-    if (e.target.closest('.nds-w')) { if (hoverCtx) askContext(hoverCtx, true); return; } // word: ask the AI
-    const row = e.target.closest('.nds-row'); if (!row) return;
+    const row = e.target.closest('.nds-row');
+    if (e.target.closest('.nds-w')) {
+      if (S.settings.showEn === false && row && !row.classList.contains('nds-peek')) {
+        row.classList.add('nds-peek');
+      }
+      if (hoverCtx) askContext(hoverCtx, true);
+      return;
+    } // word: ask the AI
+    if (!row) return;
+    if (S.settings.showEn === false) row.classList.toggle('nds-peek');
     seekToCue(+row.dataset.k);
   });
   let scrollPumpTimer = null;
@@ -1874,16 +1921,11 @@
 
   // ---------- keyboard shortcuts ----------
   window.addEventListener('keydown', e => {
-    if (!watchId() || e.ctrlKey || e.metaKey || e.altKey) return;
-    const tag = (e.target && e.target.tagName) || '';
-    if (/INPUT|TEXTAREA|SELECT/.test(tag) || (e.target && e.target.isContentEditable)) return;
-    const key = {
-      Comma: 'prev', Period: 'again', Slash: 'next',
-      KeyQ: 'q', KeyP: 'p', KeyJ: 'j', KeyR: 'r',
-      BracketLeft: 'offMinus', BracketRight: 'offPlus',
-    }[e.code];
+    if (!watchId()) return;
+    const key = N.resolveShortcut(e);
     if (!key) return;
     e.preventDefault(); e.stopImmediatePropagation();
+    if (key === 'en') return toggleEn();
     if (key === 'p') return togglePanel();
     if (key === 'j') return root.classList.toggle('nds-reveal');
     if (key === 'q') { S.settings.autoPause = !S.settings.autoPause; saveSettings(); applySettings(); flash(S.settings.autoPause ? L('自動一時停止 ON', 'Pause after each line: ON') : L('自動一時停止 OFF', 'Pause after each line: OFF')); return; }

@@ -16,10 +16,11 @@ Netflix・Amazon Prime Video・YouTube で英語を学ぶ日本語話者のた�
   - Uses your configured AI key (Claude Haiku / Gemini) in batched chunks with local IndexedDB caching (rewinds, replays, and reloads cost **zero** extra requests) to generate concise literal Japanese that follows the English phrasing and idioms closely.
   - Works **out of the box with no API key** via fast machine-translation fallback (Google Translate → YouTube `tlang` → Chrome's built-in Translator).
 - **External subtitle loader (`.srt` / `.vtt` / `.ttml`)** with drag-and-drop, timing offset controls (`±0.1s` / `±0.5s`, or `[` / `]`), and an **opaque dark subtitle backdrop + vertical position slider** — built specifically for Amazon Prime Video Japan titles that only have burned-in Japanese subtitles (`字幕版`) and no English CC track.
+- **One-button English Show/Hide toggle (`EN` button / <kbd>E</kbd> key)** for **Japanese → English prediction practice**: hide the English line while keeping Literal Japanese visible (and blurring English in the transcript sidebar to prevent spoilers), then press <kbd>E</kbd> or click **`EN`** (in the sidebar header or the floating on-player pill) — even while paused — to check the English answer instantly with zero layout jump.
 - **Full transcript sidebar**: click any line to jump straight to that moment.
 - **Click a word** → its meaning *in this line*, who you can say it to (friend / colleague / boss), and an example. Idioms like *figure it out* and *pull it off* are recognized automatically.
 - **Spaced-repetition review**: four kinds of questions, spaced 1 to 21 days apart.
-- **Keyboard shortcuts**: <kbd>,</kbd> previous line · <kbd>.</kbd> again · <kbd>/</kbd> next line · <kbd>R</kbd> repeat · <kbd>J</kbd> reveal translation · <kbd>Q</kbd> pause after each line · <kbd>P</kbd> panel · <kbd>[</kbd> / <kbd>]</kbd> subtitle offset `±0.1s`
+- **Keyboard shortcuts**: <kbd>E</kbd> toggle English on/off · <kbd>,</kbd> previous line · <kbd>.</kbd> again · <kbd>/</kbd> next line · <kbd>R</kbd> repeat · <kbd>J</kbd> reveal translation · <kbd>Q</kbd> pause after each line · <kbd>P</kbd> panel · <kbd>[</kbd> / <kbd>]</kbd> subtitle offset `±0.1s`
 
 **Free, no API key needed.** Optional: a Claude API key (Claude Haiku 5.5, ~$0.0002 a word lookup, ~$0.01–0.02 for a full movie in AI literal mode) or a free-tier Gemini API key.
 

@@ -921,6 +921,28 @@
     return (prev ? `${p}: ${prev}\n` : '') + `${c}: ${line}\n` + (next ? `${n}: ${next}\n` : '') + `${t}: ${target}`;
   }
 
+  // ---------- keyboard shortcuts ----------
+  const SHORTCUT_MAP = {
+    Comma: 'prev',
+    Period: 'again',
+    Slash: 'next',
+    KeyE: 'en',
+    KeyQ: 'q',
+    KeyP: 'p',
+    KeyJ: 'j',
+    KeyR: 'r',
+    BracketLeft: 'offMinus',
+    BracketRight: 'offPlus',
+  };
+
+  function resolveShortcut(ev) {
+    if (!ev || ev.ctrlKey || ev.metaKey || ev.altKey) return null;
+    const t = ev.target;
+    const tag = (t && t.tagName) || '';
+    if (/^(?:INPUT|TEXTAREA|SELECT)$/i.test(tag) || (t && t.isContentEditable)) return null;
+    return SHORTCUT_MAP[ev.code] || null;
+  }
+
   const api = {
     detectSite, extractYoutubeId, extractPrimeId,
     parseClock, parseVTT, parseSRT, parseTTML, parseYouTubeJson3, parseYouTubeXml, parseSubtitles,
@@ -929,6 +951,7 @@
     parseTitleQuery, pickImdbSuggestion, normalizeStremioSubtitles, normalizeOpenSubtitlesRest, rankSubtitleCandidates,
     fnv1a, translationCacheKey, planTranslationBatch,
     literalSchema, geminiLiteralSchema, literalSystem, literalPrompt, parseLiteralResponse,
+    SHORTCUT_MAP, resolveShortcut,
     tokenize, lemmas, lookupWord, lookupPhrase, cleanText, stripSdh,
     LANGS, langCode, chromeLang, netflixLang, guessLang, lmSchema, geminiSchema, lmSystem, contextPrompt, EXAMPLE_TO_EN,
   };
