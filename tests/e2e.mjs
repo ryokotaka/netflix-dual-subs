@@ -96,11 +96,11 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>E2E Demo</
     }
     if (m.type === 'gtranslate') return Promise.resolve({ ok: true, texts: m.texts.map(t => 'MT:' + t) });
     if (m.type === 'claude') {
-      return Promise.resolve({ ok: true, text: JSON.stringify({
+      return Promise.resolve({ ok: true, text: '\`\`\`json\\n' + JSON.stringify({
         meaning: 'うまくやってのける', usage: '難しいことをやり遂げる表現',
         toFriend: '◎', toColleague: '○', toSuperior: '△', pattern: 'pull ~ off',
         exampleTo: '友人に', example: 'You pulled it off!', exampleJa: 'やり遂げたね！',
-      }) });
+      }) + '\\n\`\`\`' });
     }
     return Promise.resolve({ ok: true });
   };
@@ -354,6 +354,24 @@ try {
   await until(`/Mid-movie line number 60/.test(document.querySelector('#nds-sub .nds-en').textContent)`, 'mid-movie paused EN cue #60');
   await until(`/直訳:Mid-movie line number 60/.test(document.querySelector('#nds-sub .nds-ja').textContent)`, 'mid-movie paused JA cue #60');
   console.log('✓ Mid-movie paused subtitle load immediately translates current cue');
+
+  // Test word lookup with markdown-fenced JSON from Claude, then simulated extension reload (orphaned tab)
+  await js(`(() => {
+    const w = document.querySelector('#nds-sub .nds-en .nds-w');
+    w.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    w.click();
+  })()`);
+  await until(`/うまくやってのける/.test(document.querySelector('#nds-pop .nds-ctx')?.textContent || '')`, 'fenced JSON AI context lookup');
+
+  await js(`(() => {
+    window.chrome.runtime.id = '';
+    const words = document.querySelectorAll('#nds-sub .nds-en .nds-w');
+    const w2 = words[words.length - 1];
+    w2.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    w2.click();
+  })()`);
+  await until(`/再読み込み ⌘R/.test(document.querySelector('#nds-pop .nds-ctx')?.textContent || '')`, 'orphaned tab reload guidance in popup');
+  console.log('✓ Context lookup handles fenced JSON and shows ⌘R reload message when extension was reloaded');
 } finally {
   ws.close(); chrome.kill(); server.close();
   setTimeout(() => fs.rmSync(profile, { recursive: true, force: true }), 500);

@@ -376,15 +376,20 @@
   }
   document.addEventListener('fullscreenchange', () => { mount(); syncSubViewport(); });
 
-  let ytControlsObs = null, ytControlsTarget = null;
+  let ytControlsObs = null, ytResizeObs = null, ytControlsTarget = null;
   function watchYouTubeControls() {
     if (SITE !== 'youtube') return;
     const mp = document.getElementById('movie_player');
     if (!mp || mp === ytControlsTarget) return;
     if (ytControlsObs) ytControlsObs.disconnect();
+    if (ytResizeObs) ytResizeObs.disconnect();
     ytControlsTarget = mp;
     ytControlsObs = new MutationObserver(() => syncSubViewport());
     ytControlsObs.observe(mp, { attributes: true, attributeFilter: ['class'] });
+    if (typeof ResizeObserver === 'function') {
+      ytResizeObs = new ResizeObserver(() => syncSubViewport());
+      ytResizeObs.observe(mp);
+    }
   }
 
   function resetFloatingBtns() {
@@ -1625,7 +1630,7 @@
     }
     const withAi = !!(S.ai || lmState !== 'unavailable');
     const fold = withAi && /nds-more/.test(html);
-    pop.innerHTML = (withAi ? '<div class="nds-ctx"></div>' : '') +
+    pop.innerHTML = '<div class="nds-ctx"></div>' +
       `<div class="nds-dict${fold ? ' nds-folded' : ''}">${html}` +
       (fold ? '<button class="nds-dmore">辞書をもっと見る</button>' : '') + '</div>';
     pop.querySelectorAll('.nds-star').forEach(b => {
@@ -1657,6 +1662,7 @@
   }
   pop.addEventListener('click', e => {
     if (e.target.closest('.nds-dmore')) { $('.nds-dict', pop).classList.remove('nds-folded'); e.target.remove(); return; }
+    if (e.target.closest('.nds-ctx-opt')) { if (alive()) chrome.runtime.sendMessage({ type: 'openOptions' }); else orphaned(); return; }
     if (e.target.closest('.nds-lm')) { const ctx = hoverCtx; lmInit(true).then(() => { if (ctx && hoverCtx === ctx) askContext(ctx, true); }); return; }
     const b = e.target.closest('.nds-star'); if (!b || !hoverCtx) return;
     const head = b.dataset.head;
@@ -1755,6 +1761,15 @@
     }
   }
 
+  function renderContextError(box, err) {
+    const ai = S.ai === 'claude' ? 'Claude' : S.ai === 'gemini' ? 'Gemini' : 'AI';
+    const info = N.formatContextError(err, ai, isJa());
+    box.innerHTML = esc(info.text) + (info.showSettings
+      ? ` <button class="nds-ctx-opt">${esc(L('⚙ APIキー設定', '⚙ API settings'))}</button>`
+      : '');
+    if (popAnchor) placePop(popAnchor);
+  }
+
   async function askContext(ctx, request) {
     const box = $('.nds-ctx', pop); if (!box) return;
     const key = ctxKey(ctx);
@@ -1764,10 +1779,19 @@
     };
     if (ctxStore[key]) return show(ctxStore[key].info);
     if (!request && !ctxCache.has(key)) { box.innerHTML = ''; return; }
+    if (!alive()) {
+      orphaned();
+      renderContextError(box, new Error('extension reloaded'));
+      return;
+    }
     if (!S.ai) {
       if (lmState === 'unknown') await lmInit(false);
       if (hoverCtx !== ctx) return;
-      if (lmState === 'unavailable') { box.remove(); return; }
+      if (lmState === 'unavailable') {
+        if (request) renderContextError(box, new Error('nano unavailable'));
+        else box.innerHTML = '';
+        return;
+      }
       if (lmState === 'downloadable') {
         box.innerHTML = L('文脈での意味を出すには <button class="nds-lm">AIモデルをダウンロード（数GB・無料）</button>', 'For the meaning in context, <button class="nds-lm">download the AI model (a few GB, free)</button>');
         return;
@@ -1783,14 +1807,7 @@
     } catch (e) {
       console.warn('[NDS] context meaning', e);
       ctxCache.delete(key);
-      if (hoverCtx === ctx) {
-        const ai = S.ai === 'claude' ? 'Claude' : 'Gemini';
-        box.textContent = /credit balance/i.test(e) ? L('（Claudeのクレジット残高がありません）', '(No Claude credit left)')
-          : /HTTP 429/.test(e) ? L(`（${ai}の回数制限です。少し待ってからもう一度）`, `(${ai} rate limit: try again in a moment)`)
-          : /HTTP 40[013]/.test(e) ? L(`（${ai}のAPIキーを確認してください）`, `(Check your ${ai} API key)`)
-          : /HTTP 5\d\d/.test(e) ? L(`（${ai}が混雑しています。少し待ってからもう一度）`, `(${ai} is busy: try again in a moment)`)
-          : L('（文脈での意味を取得できませんでした）', '(Could not get the meaning in context)');
-      }
+      if (hoverCtx === ctx) renderContextError(box, e);
     }
   }
 
@@ -1800,16 +1817,26 @@
   }
 
   async function askNano(prompt) {
-    const s = await lmBase.clone();
-    try { return JSON.parse(await s.prompt(prompt, { responseConstraint: lmSchema() })); } finally { s.destroy(); }
+    if (!lmBase) { lmState = 'unavailable'; throw new Error('nano unavailable'); }
+    let s = null;
+    try {
+      s = await lmBase.clone();
+      return N.parseJsonLoose(await s.prompt(prompt, { responseConstraint: lmSchema() }));
+    } catch (e) {
+      lmState = 'unavailable';
+      lmBase = null;
+      throw new Error('nano unavailable: ' + String(e && e.message ? e.message : e));
+    } finally {
+      if (s) try { s.destroy(); } catch (_) { /* ignore */ }
+    }
   }
 
-  const viaBackground = (type, schema) => prompt => {
-    if (!alive()) { orphaned(); return Promise.reject(new Error('extension reloaded')); }
-    return new Promise((res, rej) => chrome.runtime.sendMessage(
-      { type, system: lmSystem(), prompt, schema: schema() },
-      r => (r && r.ok ? res(JSON.parse(r.text)) : rej(new Error(r ? r.error : 'no response')))));
-  };
+  const viaBackground = (type, schema) => prompt =>
+    sendBg({ type, system: lmSystem(), prompt, schema: schema() })
+      .then(r => {
+        if (!r || !r.ok) throw new Error((r && r.error) || 'no response');
+        return N.parseJsonLoose(r.text);
+      });
   const askClaude = viaBackground('claude', lmSchema);
   const askGemini = viaBackground('gemini', () => N.geminiSchema(lmSchema()));
 

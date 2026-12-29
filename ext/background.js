@@ -506,10 +506,11 @@ const GEMINI = 'https://generativelanguage.googleapis.com/v1beta/';
 // thinkingBudget; try them in order and remember the first one the model accepts.
 const THINKING = [{ thinkingLevel: 'minimal' }, { thinkingLevel: 'low' }, { thinkingBudget: 0 }, null];
 
-async function gemini({ system, prompt, schema, model }) {
+async function gemini({ system, prompt, schema, model, _retried404 = false }) {
   const key = await keystore.get('gemini');
   const { nds_gemini_thinking: thinking = {} } = await chrome.storage.local.get('nds_gemini_thinking');
   if (!key) throw new Error('no Gemini API key');
+  const explicitModel = !!model;
   model = model || await geminiModel(key);
   const saved = thinking[model] || 0; // per model: which THINKING entry it accepts
   for (let i = saved; i < THINKING.length; i++) {
@@ -525,7 +526,12 @@ async function gemini({ system, prompt, schema, model }) {
         generationConfig,
       }),
     });
-    if (r.status === 404) await chrome.storage.local.remove('nds_gemini_model'); // model retired: pick again next time
+    if (r.status === 404) {
+      await chrome.storage.local.remove(['nds_gemini_model', 'nds_gemini_thinking']); // model retired: pick again
+      if (!explicitModel && !_retried404) {
+        return gemini({ system, prompt, schema, _retried404: true });
+      }
+    }
     if (!r.ok) {
       const body = await r.text();
       if (r.status === 400 && /think/i.test(body) && i < THINKING.length - 1) continue; // this setting isn't supported
@@ -533,7 +539,9 @@ async function gemini({ system, prompt, schema, model }) {
     }
     if (i !== saved) await chrome.storage.local.set({ nds_gemini_thinking: { ...thinking, [model]: i } });
     const d = await r.json();
-    return d.candidates[0].content.parts.filter(p => !p.thought).map(p => p.text || '').join('');
+    const parts = d && d.candidates && d.candidates[0] && d.candidates[0].content && d.candidates[0].content.parts;
+    if (!Array.isArray(parts) || !parts.length) throw new Error('empty Gemini response');
+    return parts.filter(p => !p.thought).map(p => p.text || '').join('');
   }
 }
 

@@ -64,7 +64,7 @@ $('ctest').onclick = async () => {
   }
   let extra = '';
   try {
-    const j = JSON.parse(r.text);
+    const j = N.parseJsonLoose(r.text);
     const [f, c, b] = L(['友人', '同僚', '目上'], ['friend ', 'colleague ', 'boss ']);
     extra = sampleText(j) + L('\n使える相手：', '\nSay it to: ') + `${f}${j.toFriend} ${c}${j.toColleague} ${b}${j.toSuperior}` +
       L('\n例文 ', '\nExample ') + `<${j.exampleTo}> ${j.example}`;
@@ -116,7 +116,7 @@ $('test').onclick = async () => {
   const best = r.results.find(x => x.model === chosen && x.ok);
   if (!best) return status(L('どのモデルも使えませんでした\n', 'No model worked\n') + lines.join('\n'), false);
   let extra = '';
-  try { extra = sampleText(JSON.parse(best.text)); } catch (_) { /* ignore */ }
+  try { extra = sampleText(N.parseJsonLoose(best.text)); } catch (_) { /* ignore */ }
   status(L('OK：一番速い ★ を使います\n', 'OK: the fastest one (★) is used\n') + lines.join('\n') + extra, true);
 };
 

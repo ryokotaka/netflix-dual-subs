@@ -470,6 +470,101 @@ test('classifyYouTubeTimedtextUrl, stripYouTubeTlang, and isLikelyEnglishCues gu
   assert.equal(N.isLikelyEnglishCues([{ text: 'I remember talking to you a year ago when you called from your car.' }]), true);
 });
 
+test('parseJsonLoose and formatContextError handle fenced JSON and actionable error reasons', () => {
+  assert.deepEqual(N.parseJsonLoose('{"meaning":"集まる"}'), { meaning: '集まる' });
+  assert.deepEqual(N.parseJsonLoose('```json\n{"meaning":"集まる"}\n```'), { meaning: '集まる' });
+  assert.deepEqual(N.parseJsonLoose('Here is the JSON:\n{"meaning":"収束する"}\nHope this helps!'), { meaning: '収束する' });
+  assert.throws(() => N.parseJsonLoose('not json at all'));
+
+  const rel = N.formatContextError(new Error('extension reloaded'), 'Claude', true);
+  assert.match(rel.text, /再読み込み ⌘R/);
+  assert.equal(rel.showSettings, false);
+
+  const inv = N.formatContextError(new Error('Extension context invalidated.'), 'Claude', false);
+  assert.match(inv.text, /Reload this tab/i);
+
+  const e404 = N.formatContextError(new Error('HTTP 404 model not found'), 'Gemini', true);
+  assert.match(e404.text, /モデルが見つかりません/);
+  assert.equal(e404.showSettings, true);
+
+  const e401 = N.formatContextError(new Error('HTTP 401 unauthorized'), 'Claude', true);
+  assert.match(e401.text, /APIキーが無効/);
+  assert.equal(e401.showSettings, true);
+
+  const nano = N.formatContextError(new Error('nano unavailable'), 'AI', true);
+  assert.match(nano.text, /内蔵AIは利用できません/);
+  assert.equal(nano.showSettings, true);
+
+  const net = N.formatContextError(new Error('TypeError: Failed to fetch'), 'Claude', true);
+  assert.match(net.text, /ネットワーク/);
+});
+
+test('background.js gemini() automatically retries once after HTTP 404 retired model', async () => {
+  const vm = require('node:vm');
+  const bgSrc = fs.readFileSync(path.join(__dirname, '..', 'ext', 'background.js'), 'utf8');
+  const store = { nds_gemini_model: 'models/gemini-old-retired-flash-lite', nds_gemini_thinking: {} };
+  const calls = [];
+  let msgHandler = null;
+  const sandbox = {
+    self: { NDS: N },
+    console,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    btoa: s => Buffer.from(s, 'binary').toString('base64'),
+    setTimeout,
+    clearTimeout,
+    importScripts: () => {},
+    keystore: {
+      get: async k => (k === 'gemini' ? 'test-gemini-key' : ''),
+      set: async () => {},
+      updateFlag: async () => {},
+    },
+    indexedDB: { open: () => ({}) },
+    chrome: {
+      runtime: {
+        onMessage: { addListener: fn => { msgHandler = fn; } },
+        onInstalled: { addListener: () => {} },
+        openOptionsPage: () => {},
+        getURL: p => p,
+      },
+      storage: {
+        local: {
+          get: async keys => {
+            const ks = Array.isArray(keys) ? keys : [keys];
+            return Object.fromEntries(ks.filter(k => k in store).map(k => [k, store[k]]));
+          },
+          set: async obj => { Object.assign(store, obj); },
+          remove: async keys => { for (const k of [].concat(keys)) delete store[k]; },
+        },
+      },
+      alarms: { get: async () => ({}), create: () => {}, onAlarm: { addListener: () => {} } },
+      downloads: { setUiOptions: async () => {}, download: async () => 1, erase: async () => {}, onChanged: { addListener: () => {}, removeListener: () => {} } },
+    },
+    fetch: async url => {
+      calls.push(url);
+      if (url.includes('gemini-old-retired-flash-lite')) {
+        return { ok: false, status: 404, text: async () => '{"error":{"message":"not found"}}' };
+      }
+      if (url.includes('models?pageSize=200')) {
+        return { ok: true, status: 200, json: async () => ({ models: [{ name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] }] }) };
+      }
+      if (url.includes('gemini-3.1-flash-lite:generateContent')) {
+        return { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: '{"meaning":"収束する"}' }] } }] }) };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  };
+  vm.runInNewContext(bgSrc, sandbox);
+  const res = await new Promise(resolve => {
+    msgHandler({ type: 'gemini', system: 'sys', prompt: 'p', schema: N.geminiSchema(N.lmSchema('ja')) }, {}, resolve);
+  });
+  assert.equal(res.ok, true, 'gemini() should succeed after automatic 404 retry');
+  assert.equal(res.text, '{"meaning":"収束する"}');
+  assert.equal(store.nds_gemini_model, 'models/gemini-3.1-flash-lite');
+  assert.equal(calls.length, 3, 'should hit retired model -> list models -> retry fresh model');
+});
+
 (async () => {
   let passed = 0;
   for (const [name, fn] of tests) {

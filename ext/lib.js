@@ -816,11 +816,29 @@
     return parts.join('\n');
   }
 
-  function parseLiteralResponse(text, expectedCount) {
+  function parseJsonLoose(text) {
     let raw = String(text || '').trim();
     const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (fenced) raw = fenced[1].trim();
-    const parsed = JSON.parse(raw);
+    try {
+      return JSON.parse(raw);
+    } catch (firstErr) {
+      const objStart = raw.indexOf('{');
+      const objEnd = raw.lastIndexOf('}');
+      if (objStart >= 0 && objEnd > objStart) {
+        try { return JSON.parse(raw.slice(objStart, objEnd + 1)); } catch (_) { /* fall through */ }
+      }
+      const arrStart = raw.indexOf('[');
+      const arrEnd = raw.lastIndexOf(']');
+      if (arrStart >= 0 && arrEnd > arrStart) {
+        try { return JSON.parse(raw.slice(arrStart, arrEnd + 1)); } catch (_) { /* fall through */ }
+      }
+      throw firstErr;
+    }
+  }
+
+  function parseLiteralResponse(text, expectedCount) {
+    const parsed = parseJsonLoose(text);
     const items = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.items) ? parsed.items : null);
     if (!items) throw new Error('invalid literal translation payload');
     const out = new Array(expectedCount).fill('');
@@ -829,6 +847,83 @@
       out[item.i] = String(item.t || '').replace(/\s*(?:\\n|\r?\n)\s*/g, '\n').trim();
     }
     return out;
+  }
+
+  function formatContextError(err, aiName = 'AI', isJa = true) {
+    const msg = String((err && err.message) || err || '');
+    const ai = aiName || 'AI';
+    if (/extension reloaded|Extension context invalidated|Receiving end does not exist/i.test(msg)) {
+      return {
+        text: isJa
+          ? '（拡張機能が更新されました。このタブを再読み込み ⌘R してください）'
+          : '(Extension was updated. Reload this tab with ⌘R / F5.)',
+        showSettings: false,
+      };
+    }
+    if (/credit balance/i.test(msg)) {
+      return {
+        text: isJa ? '（Claudeのクレジット残高がありません）' : '(No Claude credit left)',
+        showSettings: true,
+      };
+    }
+    if (/no (?:Claude|Gemini) API key/i.test(msg)) {
+      return {
+        text: isJa ? '（APIキーが未設定です）' : '(No API key configured)',
+        showSettings: true,
+      };
+    }
+    if (/nano unavailable/i.test(msg)) {
+      return {
+        text: isJa ? '（このブラウザの内蔵AIは利用できません）' : '(Built-in browser AI is unavailable here)',
+        showSettings: true,
+      };
+    }
+    if (/HTTP 429/.test(msg)) {
+      return {
+        text: isJa ? `（${ai}の回数制限です。少し待ってからもう一度）` : `(${ai} rate limit: try again in a moment)`,
+        showSettings: false,
+      };
+    }
+    if (/HTTP 40[13]/.test(msg)) {
+      return {
+        text: isJa ? `（${ai}のAPIキーが無効です。設定を確認してください）` : `(${ai} API key is invalid — check settings)`,
+        showSettings: true,
+      };
+    }
+    if (/HTTP 404/.test(msg)) {
+      return {
+        text: isJa ? `（${ai}のモデルが見つかりません。設定のAPIテストを実行してください）` : `(${ai} model not found — run API test in settings)`,
+        showSettings: true,
+      };
+    }
+    if (/HTTP 400/.test(msg)) {
+      return {
+        text: isJa ? `（${ai}のリクエストエラー。設定のAPIテストで確認してください）` : `(${ai} request error — check API test in settings)`,
+        showSettings: true,
+      };
+    }
+    if (/HTTP 5\d\d/.test(msg)) {
+      return {
+        text: isJa ? `（${ai}が混雑しています。少し待ってからもう一度）` : `(${ai} is busy: try again in a moment)`,
+        showSettings: false,
+      };
+    }
+    if (/Failed to fetch|NetworkError|network|timeout/i.test(msg)) {
+      return {
+        text: isJa ? '（ネットワーク接続を確認してください）' : '(Network error — check your connection)',
+        showSettings: false,
+      };
+    }
+    if (/JSON|Unexpected token|SyntaxError/i.test(msg)) {
+      return {
+        text: isJa ? `（${ai}の応答形式を解釈できませんでした。もう一度クリックしてください）` : `(${ai} returned an unexpected format — try clicking again)`,
+        showSettings: false,
+      };
+    }
+    return {
+      text: isJa ? '（文脈での意味を取得できませんでした）' : '(Could not get the meaning in context)',
+      showSettings: false,
+    };
   }
 
   // ---------- tokenizing & lemmatizing ----------
@@ -1040,7 +1135,7 @@
     isGzipBytes, isZipBytes, extractSubtitleFromZip, extractSubtitleFromBytes, stripSubtitleAds,
     parseTitleQuery, pickImdbSuggestion, normalizeStremioSubtitles, normalizeOpenSubtitlesRest, rankSubtitleCandidates,
     fnv1a, translationCacheKey, planTranslationBatch,
-    literalSchema, geminiLiteralSchema, literalSystem, literalPrompt, parseLiteralResponse,
+    literalSchema, geminiLiteralSchema, literalSystem, literalPrompt, parseJsonLoose, parseLiteralResponse, formatContextError,
     SHORTCUT_MAP, resolveShortcut,
     tokenize, lemmas, lookupWord, lookupPhrase, cleanText, stripSdh,
     LANGS, langCode, chromeLang, netflixLang, guessLang, lmSchema, geminiSchema, lmSystem, contextPrompt, EXAMPLE_TO_EN,
